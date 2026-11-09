@@ -1,0 +1,17 @@
+---
+name: "Azure Container Registry Login"
+description: "Authenticate the Docker/Azure CLI session against the registry (requires az login to already have run)"
+
+inputs:
+  acr-name:
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - id: acr-login
+      name: Login to ACR
+      shell: bash
+      env:
+        ACR_NAME: ${{ inputs.acr-name }}
+      run: az acr login --name "$ACR_NAME"

@@ -1,0 +1,52 @@
+---
+name: "Terraform Cleanup"
+description: >-
+  Remove secret-backed Terraform variables, unencrypted plan files, and clear exported Terraform
+  variable values after Terraform finishes.
+
+inputs:
+  working-directory:
+    description: "Directory holding the root module."
+    required: true
+  plan-files:
+    description: "Space-separated plaintext plan files, relative to working-directory."
+    required: false
+    default: ""
+  terraform-variable-names:
+    description: "Space-separated TF_VAR_* names exported by terraform-write-variables."
+    required: false
+    default: ""
+  variable-files:
+    description: "Space-separated files written by terraform-write-variables, relative to working-directory."
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Remove Terraform secrets and plan files
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working-directory }}
+        PLAN_FILES: ${{ inputs.plan-files }}
+        TERRAFORM_VARIABLE_NAMES: ${{ inputs.terraform-variable-names }}
+        VARIABLE_FILES: ${{ inputs.variable-files }}
+      run: |
+        set -euo pipefail
+
+        read -r -a variable_files <<<"${VARIABLE_FILES}"
+        for variable_file in "${variable_files[@]}"; do
+          rm -f "${WORKING_DIR}/${variable_file}"
+        done
+
+        read -r -a plan_files <<<"${PLAN_FILES}"
+        for plan_file in "${plan_files[@]}"; do
+          rm -f "${WORKING_DIR}/${plan_file}"
+        done
+
+        # GITHUB_ENV is append-only, so writing an empty value prevents each secret from being
+        # propagated to later steps even though it cannot unset the current shell environment.
+        read -r -a terraform_variable_names <<<"${TERRAFORM_VARIABLE_NAMES}"
+        for variable_name in "${terraform_variable_names[@]}"; do
+          printf '%s=\n' "${variable_name}" >>"${GITHUB_ENV}"
+        done

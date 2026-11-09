@@ -1,0 +1,35 @@
+---
+name: "Push Image to Azure Container Registry"
+description: "Push a locally-built, already-verified image to ACR and read back its published digest"
+
+inputs:
+  image-ref:
+    required: true
+
+outputs:
+  digest:
+    value: ${{ steps.push.outputs.digest }}
+  digest-ref:
+    description: >-
+      <repo>@sha256:... form of image-ref. Downstream steps (sign, verify) must use this
+      rather than the mutable :<version> tag, so they operate on the exact manifest that
+      was just scanned/tested/pushed rather than whatever the tag happens to resolve to.
+    value: ${{ steps.push.outputs.digest-ref }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: push
+      name: Push Image
+      shell: bash
+      env:
+        IMAGE_REF: ${{ inputs.image-ref }}
+      run: |
+        set -euo pipefail
+        docker push "$IMAGE_REF"
+        digest=$(docker buildx imagetools inspect "$IMAGE_REF" --format '{{json .Manifest.Digest}}' | tr -d '"')
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+        repo_ref="$IMAGE_REF"
+        repo_ref="${repo_ref%%:*}"
+        echo "digest-ref=${repo_ref}@${digest}" >> "$GITHUB_OUTPUT"

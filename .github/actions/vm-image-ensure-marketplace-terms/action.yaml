@@ -1,0 +1,57 @@
+---
+name: "Ensure Marketplace Terms Accepted"
+description: >
+  Paid/BYOL marketplace images (and any gallery image built FROM one - the
+  Plan requirement is transitive, see sources.pkr.hcl) need the publisher's
+  Plan agreement accepted on this subscription before a VM can be deployed
+  from them, for either the Packer build VM or the later test VM deploy.
+  Checks az vm image terms show and accepts only if not already accepted -
+  a no-op on every run after the first. Must run before
+  ensure-image-definition: accepting terms has no dependency on the target
+  gallery image definition existing, but creating/capturing into a
+  plan-gated definition can fail if the agreement isn't accepted first.
+
+inputs:
+  plan-required:
+    description: parse-image-metadata's plan-required ("true"/"false")
+    required: true
+  plan-name:
+    default: ""
+  plan-product:
+    default: ""
+  plan-publisher:
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - id: ensure
+      name: Ensure Marketplace Terms Accepted
+      shell: bash
+      env:
+        PLAN_REQUIRED: ${{ inputs.plan-required }}
+        PLAN_NAME: ${{ inputs.plan-name }}
+        PLAN_PRODUCT: ${{ inputs.plan-product }}
+        PLAN_PUBLISHER: ${{ inputs.plan-publisher }}
+      run: |
+        set -euo pipefail
+        if [[ "$PLAN_REQUIRED" != "true" ]]; then
+          echo "No Plan on this image's ancestry - nothing to accept."
+          exit 0
+        fi
+
+        plan_name="$PLAN_NAME"
+        plan_product="$PLAN_PRODUCT"
+        plan_publisher="$PLAN_PUBLISHER"
+
+        accepted="$(az vm image terms show \
+          --publisher "$plan_publisher" --offer "$plan_product" --plan "$plan_name" \
+          --query "accepted" -o tsv 2>/dev/null || echo "false")"
+
+        if [[ "$accepted" == "true" ]]; then
+          echo "Marketplace terms already accepted for ${plan_publisher}/${plan_product}/${plan_name}."
+        else
+          echo "::warning::Accepting marketplace terms for ${plan_publisher}/${plan_product}/${plan_name} on this subscription."
+          az vm image terms accept \
+            --publisher "$plan_publisher" --offer "$plan_product" --plan "$plan_name" >/dev/null
+        fi

@@ -1,0 +1,120 @@
+---
+name: "Compute Content Hash"
+description: >
+  sha256 over every file that can change this image's build output: the manifest,
+  ansible.vars_file, referenced role directories, the shared build playbook, the OS family's
+  Packer templates, and the shared pkrvars-rendering script — the definition-changed rebuild
+  trigger, alongside check-image-freshness's parent-changed trigger.
+
+inputs:
+  image-id:
+    description: Manifest id — used to locate build_manifests/<id>.yml
+    required: true
+  image-json:
+    description: JSON for one build from build_manifests/<id>.yml
+    required: true
+
+outputs:
+  content-hash:
+    value: ${{ steps.hash.outputs.content-hash }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: hash
+      name: Compute Content Hash
+      shell: bash
+      env:
+        IMAGE_ID: ${{ inputs.image-id }}
+        IMAGE_JSON: ${{ inputs.image-json }}
+      run: |
+        set -euo pipefail
+        image_id="$IMAGE_ID"
+        manifest="build_manifests/${image_id}.yml"
+        vars_file="$(echo "$IMAGE_JSON" | jq -r '.ansible.vars_file // empty')"
+        os_family="$(echo "$IMAGE_JSON" | jq -r '.os_family')"
+        files=(
+          "$manifest" "ansible/playbooks/build.yml"
+          "${GITHUB_ACTION_PATH}/../vm-image-packer-generate-vars/generate-packer-vars.jq"
+          "${GITHUB_ACTION_PATH}/../vm-image-run-cinc-auditor-tests/scripts/run-cinc-auditor-tests.sh"
+        )
+        if [[ -n "$vars_file" ]]; then
+          if [[ ! -f "$vars_file" ]]; then
+            echo "::error::Ansible vars file is missing: $vars_file"
+            exit 1
+          fi
+          files+=("$vars_file")
+        fi
+        cinc_tests_json="$(echo "$IMAGE_JSON" | jq -c '.cinc_tests')"
+        if ! jq -e 'type == "array" and length > 0' <<<"$cinc_tests_json" >/dev/null; then
+          echo "::error::cinc_tests must be a non-empty array"
+          exit 1
+        fi
+
+        while IFS= read -r test_json; do
+          local_profile_path="$(jq -r '.profile.local_profile_path // empty' <<<"$test_json")"
+          remote_profile_key="$(jq -r '.profile.remote_profile_key // empty' <<<"$test_json")"
+          inputs_file="$(jq -r '.inputs_file // empty' <<<"$test_json")"
+          waiver_file="$(jq -r '.waiver_file // empty' <<<"$test_json")"
+
+          if [[ -n "$local_profile_path" && -n "$remote_profile_key" ]] || [[ -z "$local_profile_path" && -z "$remote_profile_key" ]]; then
+            echo "::error::Each cinc_tests entry must specify exactly one profile path or remote profile key"
+            exit 1
+          fi
+
+          if [[ -n "$local_profile_path" ]]; then
+            if ! [[ "$local_profile_path" =~ ^cinc-auditor/profiles/[^/]+$ ]] || [[ ! -d "$local_profile_path" ]]; then
+              echo "::error::Cinc Auditor local profile path is invalid or missing: $local_profile_path"
+              exit 1
+            fi
+            profile_symlinks="$(find "$local_profile_path" -type l -print -quit)"
+            if [[ -L cinc-auditor || -L cinc-auditor/profiles || -n "$profile_symlinks" ]]; then
+              echo "::error::Cinc Auditor local profiles must not contain or traverse symlinks: $local_profile_path"
+              exit 1
+            fi
+            while IFS= read -r file; do
+              files+=("$file")
+            done < <(find "$local_profile_path" -type f | sort)
+          else
+            if [[ ! -f "cinc-auditor/remote-profile-sources.yml" ]]; then
+              echo "::error::Cinc Auditor remote profile source registry is missing"
+              exit 1
+            fi
+            source="$(PROFILE_KEY="$remote_profile_key" yq -r '.profiles[strenv(PROFILE_KEY)].source // ""' cinc-auditor/remote-profile-sources.yml)"
+            ref="$(PROFILE_KEY="$remote_profile_key" yq -r '.profiles[strenv(PROFILE_KEY)].ref // ""' cinc-auditor/remote-profile-sources.yml)"
+            if [[ -z "$source" || ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Cinc Auditor remote profile key is missing or not pinned to a commit SHA: $remote_profile_key"
+              exit 1
+            fi
+          fi
+
+          for file in "$inputs_file" "$waiver_file"; do
+            if [[ -n "$file" ]]; then
+              if [[ ! -f "$file" ]]; then
+                echo "::error::Cinc Auditor test file is missing: $file"
+                exit 1
+              fi
+              files+=("$file")
+            fi
+          done
+        done < <(jq -c '.[]' <<<"$cinc_tests_json")
+
+        if [[ "$cinc_tests_json" == *'"remote_profile_key"'* ]]; then
+          files+=("cinc-auditor/remote-profile-sources.yml")
+        fi
+        while IFS= read -r role; do
+          while IFS= read -r f; do
+            files+=("$f")
+          done < <(find "ansible/roles/${role}" -type f | sort)
+        done < <(echo "$IMAGE_JSON" | jq -r '.ansible.roles[]')
+
+        # Packer templates for this image's OS family — a change here (e.g. a new
+        # provisioner, a variable default) changes the build output just as much as an
+        # ansible role change does, and was previously excluded from the hash entirely.
+        while IFS= read -r f; do
+          files+=("$f")
+        done < <(find "packer/${os_family}" -type f -name '*.pkr.hcl' | sort)
+
+        hash=$(cat "${files[@]}" | sha256sum | cut -d' ' -f1)
+        echo "Hashed ${#files[@]} files for ${image_id}: $hash"
+        echo "content-hash=$hash" >>"$GITHUB_OUTPUT"

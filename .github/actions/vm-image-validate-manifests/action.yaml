@@ -1,0 +1,32 @@
+---
+name: "Validate Build Manifests"
+description: >
+  Validates every build_manifests/*.yml against build_manifests/schema.json
+  before the matrix is computed, so a malformed manifest fails fast with a
+  clear schema error instead of surfacing later as a cryptic jq/Packer
+  failure. A gallery parent is not required to be defined in the same
+  repository, so no cross-manifest parent matching is done here.
+
+inputs:
+  check-jsonschema-version:
+    description: "check-jsonschema version to run (via pipx, ephemeral - not cached)."
+    required: false
+    default: "0.37.2"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Validate Manifests Against Schema
+      shell: bash
+      env:
+        CHECK_JSONSCHEMA_VERSION: ${{ inputs.check-jsonschema-version }}
+      run: |
+        set -euo pipefail
+        rc=0
+        for f in build_manifests/*.yml; do
+          echo "Validating ${f}"
+          if ! pipx run "check-jsonschema==${CHECK_JSONSCHEMA_VERSION}" --schemafile build_manifests/schema.json "$f"; then
+            rc=1
+          fi
+        done
+        exit "$rc"

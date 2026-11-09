@@ -1,0 +1,79 @@
+---
+name: "Resolve Terraform YAML Environment Matrix"
+description: >-
+  Build a Terraform validation matrix from every YAML input manifest matched by a path or glob.
+
+inputs:
+  working-directory:
+    description: "Terraform root containing the YAML input manifests."
+    required: true
+  terraform-input-file-pattern:
+    description: "YAML input manifest path or glob, relative to the Terraform root."
+    required: true
+  validate-all-manifests:
+    description: "Select all matching deployable manifests instead of filtering by changed files."
+    default: "false"
+  allow-empty-manifests:
+    description: "Return empty matrices when no deployable manifests match."
+    default: "false"
+  terraform-state-blob-name:
+    description: >-
+      Explicit state key template; blank values are rejected. Use {request-key}.tfstate
+      for <manifest>-<environment>.tfstate or {environment} for the current environment.
+    required: true
+  runs-on:
+    description: "Runner label for every generated validation job."
+    required: true
+  base-sha:
+    description: "PR base commit SHA. Leave blank to validate every environment."
+    required: false
+    default: ""
+  head-sha:
+    description: "PR head commit SHA. Leave blank to validate every environment."
+    required: false
+    default: ""
+  shared-working-directory:
+    description: "Directory holding a shared-resources root. A non-empty value builds one shared matrix entry per manifest."
+    required: false
+    default: ""
+  shared-terraform-state-blob-name:
+    description: "State key template used by shared-resources matrix entries. Use {request-key} for <manifest>-shared."
+    required: false
+    default: "{request-key}.tfstate"
+  environment-filter:
+    description: "Select one declared workload environment, or all."
+    required: false
+    default: "all"
+
+outputs:
+  matrix:
+    description: "JSON strategy matrix containing one entry per environment."
+    value: ${{ steps.resolve.outputs.matrix }}
+  has-environments:
+    description: "Whether the matrix contains at least one environment."
+    value: ${{ steps.resolve.outputs.has-environments }}
+  shared-matrix:
+    description: "JSON strategy matrix containing the shared-resources entry."
+    value: ${{ steps.resolve.outputs.shared-matrix }}
+  has-shared-resources:
+    description: "Whether the shared-resources matrix contains an entry."
+    value: ${{ steps.resolve.outputs.has-shared-resources }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: resolve
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working-directory }}
+        INPUT_FILE_PATTERN: ${{ inputs.terraform-input-file-pattern }}
+        VALIDATE_ALL_MANIFESTS: ${{ inputs.validate-all-manifests }}
+        ALLOW_EMPTY_MANIFESTS: ${{ inputs.allow-empty-manifests }}
+        STATE_KEY_TEMPLATE: ${{ inputs.terraform-state-blob-name }}
+        RUNNER_INPUT: ${{ inputs.runs-on }}
+        BASE_SHA: ${{ inputs.base-sha }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+        SHARED_WORKING_DIRECTORY: ${{ inputs.shared-working-directory }}
+        SHARED_STATE_KEY: ${{ inputs.shared-terraform-state-blob-name }}
+        ENVIRONMENT_FILTER: ${{ inputs.environment-filter }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/discover-matrix.sh"

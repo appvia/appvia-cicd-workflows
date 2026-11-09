@@ -1,0 +1,35 @@
+---
+name: "Structure Test"
+description: "Assert the built image's actual shape (binaries, versions, user, entrypoint) and behaviour matches intent"
+
+inputs:
+  image-ref:
+    required: true
+  configs:
+    description: Space-separated tests/*.yml paths to combine
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - id: test
+      name: Run Structure Tests
+      shell: bash
+      env:
+        IMAGE_REF: ${{ inputs.image-ref }}
+        CONFIGS: ${{ inputs.configs }}
+      run: |
+        set -euo pipefail
+        # Run each config file as its own invocation, not combined via multiple --config
+        # flags on one command — combining them merges every file's results into a single
+        # flat block keyed off whichever file's header printed last, making failures hard
+        # to attribute. One invocation per file keeps each file's own pass/fail grouped
+        # under its own header.
+        status=0
+        # shellcheck disable=SC2086
+        for c in $CONFIGS; do
+          if ! container-structure-test test --image "$IMAGE_REF" --config "$c"; then
+            status=1
+          fi
+        done
+        exit "$status"

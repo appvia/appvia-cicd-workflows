@@ -1,0 +1,104 @@
+---
+name: "VM Image: Install Build Tooling"
+description: >-
+  Install the CLI tools the VM image build pipeline depends on (yq, packer, cinc-auditor,
+  gitleaks, ansible-lint), each independently optional - pass only the version(s) you need. Thin
+  wrapper over install-checksummed-tools (binary downloads) and vm-image-install-cinc-auditor
+  (cinc-auditor's install is a dpkg package resolved dynamically via omnitruck). ansible-lint is
+  installed into its own venv via pip, which already verifies package integrity itself.
+
+inputs:
+  yq-version:
+    description: "mikefarah/yq version to install. Empty = skip."
+    required: false
+    default: ""
+  yq-sha256:
+    description: >-
+      SHA-256 checksum for yq_linux_amd64 at yq-version. Required if yq-version is set. yq does
+      not publish a standard per-asset checksums file (its "checksums" release asset uses a
+      custom multi-algorithm format), so the hash is pinned here directly - pair this with a
+      renovate regex manager that updates yq-version and yq-sha256 together.
+    required: false
+    default: ""
+  packer-version:
+    description: "hashicorp/packer version to install. Empty = skip."
+    required: false
+    default: ""
+  cinc-auditor-version:
+    description: "cinc-project/auditor version to install (via omnitruck). Empty = skip."
+    required: false
+    default: ""
+  gitleaks-version:
+    description: "gitleaks/gitleaks version to install. Empty = skip."
+    required: false
+    default: ""
+  ansible-lint-version:
+    description: "ansible-lint version to install (via pip, into its own venv). Empty = skip."
+    required: false
+    default: ""
+  enable-caching:
+    description: "Restore and save the tool cache."
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Build checksummed tools list
+      id: build_list
+      shell: bash
+      env:
+        YQ_VERSION: ${{ inputs.yq-version }}
+        YQ_SHA256: ${{ inputs.yq-sha256 }}
+        PACKER_VERSION: ${{ inputs.packer-version }}
+        GITLEAKS_VERSION: ${{ inputs.gitleaks-version }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/build-tools-list.sh"
+
+    - name: Install checksummed binary tools
+      if: steps.build_list.outputs.tools != '[]'
+      uses: $/.github/actions/install-checksummed-tools
+      with:
+        tools: ${{ steps.build_list.outputs.tools }}
+        enable-caching: ${{ inputs.enable-caching }}
+
+    - name: Install cinc-auditor
+      if: inputs.cinc-auditor-version != ''
+      uses: $/.github/actions/vm-image-install-cinc-auditor
+      with:
+        version: ${{ inputs.cinc-auditor-version }}
+        enable-caching: ${{ inputs.enable-caching }}
+
+    - name: Restore ansible-lint cache
+      id: ansible_lint_cache
+      if: inputs.ansible-lint-version != '' && inputs.enable-caching == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ~/.local/ansible-lint-venv
+        key: ansible-lint-${{ runner.os }}-${{ inputs.ansible-lint-version }}
+
+    # Installed into its own venv (pulling in a compatible ansible-core automatically), kept
+    # separate from setup-ansible's own pinned ansible-core venv. Its bin/ is added to PATH below
+    # rather than symlinking just the script, so ansible-lint finds its own venv already on PATH
+    # instead of having to patch PATH itself at startup.
+    - name: Install ansible-lint
+      if: inputs.ansible-lint-version != '' && steps.ansible_lint_cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        ANSIBLE_LINT_VERSION: ${{ inputs.ansible-lint-version }}
+      run: |
+        set -euo pipefail
+        python3 -m venv "${HOME}/.local/ansible-lint-venv"
+        "${HOME}/.local/ansible-lint-venv/bin/pip" install -q "ansible-lint==${ANSIBLE_LINT_VERSION}"
+
+    - name: Save ansible-lint cache
+      if: inputs.ansible-lint-version != '' && inputs.enable-caching == 'true' && steps.ansible_lint_cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ~/.local/ansible-lint-venv
+        key: ${{ steps.ansible_lint_cache.outputs.cache-primary-key }}
+
+    - name: Add ansible-lint to PATH
+      if: inputs.ansible-lint-version != ''
+      shell: bash
+      run: echo "${HOME}/.local/ansible-lint-venv/bin" >>"${GITHUB_PATH}"

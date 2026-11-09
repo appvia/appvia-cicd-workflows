@@ -1,0 +1,557 @@
+---
+# =============================================================================
+# Terraform Plan & Validate (Azure)
+#
+# Reusable, input-driven workflow that plans every environment in matching YAML input manifests.
+# Designed to be run on non-default branches and PRs.
+#
+# A handful of steps stay gated on github.event_name == 'pull_request' because they
+# need data only that event carries. Those guards are commented individually.
+# On a manual run the job summary and the plan-<environment> artifact carry the
+# output that the pull request comment would otherwise provide.
+#
+# Secrets are consumed via `secrets: inherit` in the consumer. That is what allows
+# any TF_VAR_* secret to be mapped onto a Terraform variable without editing a
+# workflow, and it is the only supported calling convention.
+# =============================================================================
+
+name: Terraform Plan and Validate
+
+on:
+  workflow_call:
+    inputs:
+      lock-id:
+        description: "Optional stale Terraform lock UUID to force-unlock before planning. Ensure its owning run has stopped."
+        required: false
+        default: ""
+        type: string
+      # --- Environment and location ------------------------------------------
+      environment:
+        description: >-
+          Default Terraform environment for discovery, repository-wide checks, and result
+          publication. Plan environments are derived from terraform-input-file-pattern.
+        required: true
+        type: string
+      working-directory:
+        description: "Directory holding the root module."
+        required: false
+        default: "terraform"
+        type: string
+      shared-working-directory:
+        description: "Directory holding the shared-resources root. An empty value disables shared-resource jobs."
+        required: false
+        default: ""
+        type: string
+
+      # --- Runner ------------------------------------------------------------
+      runs-on:
+        description: "Runner label."
+        required: false
+        default: "ubuntu-2404-2core"
+        type: string
+      job-timeout-minutes:
+        description: >-
+          Job timeout in minutes, applied to every job. Raise it for slow Azure resources: an Azure
+          Firewall and similar can take around forty-five minutes on its own.
+        required: false
+        default: 90
+        type: number
+
+      # --- Toolchain ---------------------------------------------------------
+      install-tools:
+        description: >-
+          Install the toolchain when true. When false nothing is installed and the workflow instead
+          verifies that a bring-your-own runner image already provides every tool it needs, in which
+          case every version input is ignored.
+        required: false
+        default: true
+        type: boolean
+      enable-caching:
+        description: >-
+          Cache the installed tool binaries and the Terraform provider plugins between runs. Turn it
+          off to force a clean download of both.
+        required: false
+        default: true
+        type: boolean
+      node-version:
+        description: "Pinned Node.js version. Required when install-tools is true."
+        required: false
+        default: "22"
+        type: string
+      terraform-version:
+        description: "Pinned Terraform version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      tflint-version:
+        description: "Pinned TFLint version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      terraform-docs-version:
+        description: "Pinned terraform-docs version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      checkov-version:
+        description: "Pinned Checkov version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      conftest-version:
+        description: "Pinned Conftest version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      infracost-version:
+        description: "Pinned Infracost version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      commitlint-version:
+        description: "Pinned @commitlint/cli npm version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      pre-commit-version:
+        description: "Pinned pre-commit version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      yq-version:
+        description: "Pinned mikefarah/yq version used to read YAML input manifests."
+        required: false
+        default: "4.53.6"
+        type: string
+
+      # --- Terraform behaviour -----------------------------------------------
+      enable-terraform-state-check:
+        description: "Skip environment plans when the shared-resources state for the same manifest is empty or missing. Manifests without a shared-working-directory plan regardless. When false, plan regardless of state."
+        required: false
+        default: true
+        type: boolean
+      terraform-state-blob-name:
+        description: >-
+          Explicit blob key template within the state container; blank values are rejected.
+          Use {request-key}.tfstate for <manifest>-<environment>.tfstate, or {environment}
+          to substitute the environment currently being planned. Must match the deployed state key.
+        required: true
+        type: string
+      terraform-input-file-pattern:
+        description: >-
+          YAML input manifest path or glob relative to the working directory. Each manifest's
+          environments list determines Terraform plans; other top-level values become Terraform
+          input variables.
+        required: true
+        type: string
+      validate-all-manifests:
+        description: "Validate all matching deployable manifests instead of filtering by PR changes."
+        default: false
+        type: boolean
+      allow-empty-manifests:
+        description: "Allow no deployable manifests to match and skip the plan matrices."
+        default: false
+        type: boolean
+      shared-terraform-state-blob-name:
+        description: "State key template used for shared-resources plans. Use {request-key} for <manifest>-shared."
+        required: false
+        default: "{request-key}.tfstate"
+        type: string
+      terraform-common-var-file:
+        description: "Shared var-file applied to every environment. Ignored when the file is absent."
+        required: false
+        default: "environments/common.tfvars"
+        type: string
+      terraform-parallelism:
+        description: >-
+          Number of resource operations Terraform runs concurrently. Left at Terraform's own default
+          of ten, which is a deliberate choice: raising it on a large landing zone tends to trip
+          Azure Resource Manager throttling and produce intermittent failures rather than a faster
+          apply.
+        required: false
+        default: 10
+        type: number
+      terraform-log-level:
+        description: >-
+          Value for TF_LOG on plan and apply. One of TRACE, DEBUG, INFO, WARN, ERROR or OFF. Blank
+          disables Terraform debug logging.
+        required: false
+        default: ""
+        type: string
+
+      # --- Checks ------------------------------------------------------------
+      enable-commitlint:
+        description: "Run commitlint against the pull request commits."
+        required: false
+        default: true
+        type: boolean
+      commitlint-config-file:
+        description: "Commitlint configuration file. Defaults to .commitlintrc.yml"
+        required: false
+        default: ".commitlintrc.yml"
+        type: string
+      tflint-config-file:
+        description: "TFLint configuration file. Defaults to .tflint.hcl"
+        required: false
+        default: ".tflint.hcl"
+        type: string
+      pre-commit-config-file:
+        description: "Pre-commit configuration file. Defaults to .pre-commit-config.yaml."
+        required: false
+        default: ".pre-commit-config.yaml"
+        type: string
+      checkov-config-file:
+        description: "Checkov configuration file. Defaults to .checkov.yml."
+        required: false
+        default: ".checkov.yml"
+        type: string
+      upload-sarif:
+        description: "Upload Checkov SARIF results to GitHub Security."
+        required: false
+        default: true
+        type: boolean
+      enable-infracost:
+        description: "Run Infracost cost estimation. Requires the INFRACOST_API_KEY secret."
+        required: false
+        default: false
+        type: boolean
+      skip-pre-commit:
+        description: "Skip running pre-commit hooks."
+        required: false
+        default: 'terraform_tflint,terraform_checkov'
+        type: string
+
+      # --- Private modules access ------------------------------------
+      github-app-owner:
+        description: "Owner the GitHub App token is scoped to. Defaults to current org if not set."
+        required: false
+        default: ""
+        type: string
+      github-repositories:
+        description: "Repositories comma separated list of repositories to scope the GitHub App token to. Empty will be scoped to all repositories."
+        required: false
+        default: ""
+        type: string
+      github-permission-readonly:
+        description: "All permissions grants will be read-only. Any overrides on individual permissions will be ignored."
+        required: false
+        default: true
+        type: boolean
+      github-app-auth-pwsh:
+        description: "Whether to use the GitHub App login PowerShell action, used for Bootstrap only."
+        required: false
+        default: true
+        type: boolean
+
+    secrets:
+      AZURE_CLIENT_ID:
+        description: "Azure client ID for OIDC authentication."
+        required: true
+      AZURE_TENANT_ID:
+        description: "Azure tenant ID for OIDC authentication."
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        description: "Azure subscription ID the deployment targets."
+        required: true
+      AZURE_STORAGE_RESOURCE_GROUP_NAME:
+        description: "Resource group containing the Terraform state storage account."
+        required: true
+      AZURE_STORAGE_ACCOUNT_NAME:
+        description: "Storage account containing Terraform state."
+        required: true
+      AZURE_STORAGE_CONTAINER_NAME:
+        description: "Blob container containing Terraform state. One container per repository."
+        required: true
+      AZURE_STORAGE_SUBSCRIPTION_ID:
+        description: "Subscription containing the Terraform state storage account. Defaults to AZURE_SUBSCRIPTION_ID when blank."
+        required: false
+      TERRAFORM_VARIABLES_JSON:
+        description: >-
+          JSON object of Terraform input variables, written to 20-github-secrets.auto.tfvars.json in
+          the working directory. Use it for structured values that must not be committed to
+          environments/*.tfvars. Individual TF_VAR_* secrets take precedence over it.
+        required: false
+      INFRACOST_API_KEY:
+        description: "Infracost API key. Required when enable-infracost is true."
+        required: false
+      GH_APP_ID:
+        description: "GitHub App ID used to pull private modules & auth to GitHub. Blank disables private module authentication."
+        required: false
+      GH_APP_INSTALLATION_ID:
+        description: "GitHub App Installation ID used to pull private modules & auth to GitHub. Required when GH_APP_ID is set."
+        required: false
+      GH_APP_PRIVATE_KEY:
+        description: "Private key for the GitHub App. Required when github-app-id is set."
+        required: false
+
+jobs:
+  discover-environments:
+    name: Discover envs
+    permissions:
+      contents: read
+    uses: $/.github/workflows/terraform-discover-yaml-environments.yaml
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      terraform-input-file-pattern: ${{ inputs.terraform-input-file-pattern }}
+      validate-all-manifests: ${{ inputs.validate-all-manifests }}
+      allow-empty-manifests: ${{ inputs.allow-empty-manifests }}
+      terraform-state-blob-name: ${{ inputs.terraform-state-blob-name }}
+      runs-on: ${{ inputs.runs-on }}
+      github-environment: ${{ format('plan-{0}', inputs.environment) }}
+      install-tools: ${{ inputs.install-tools }}
+      enable-caching: ${{ inputs.enable-caching }}
+      yq-version: ${{ inputs.yq-version }}
+      base-sha: ${{ github.event.pull_request.base.sha }}
+      head-sha: ${{ github.event.pull_request.head.sha }}
+      shared-working-directory: ${{ inputs.shared-working-directory }}
+      shared-terraform-state-blob-name: ${{ inputs.shared-terraform-state-blob-name }}
+
+  # ---------------------------------------------------------------------------
+  # Repository-wide checks do not depend on a selected tfvars file, so execute
+  # them once before the per-file plan matrix.
+  repository-checks:
+    name: Repo checks
+    if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ${{ inputs.runs-on }}
+    environment: ${{ format('plan-{0}', inputs.environment) }}
+    outputs:
+      commitlint: ${{ steps.commitlint.outcome }}
+      fmt-check: ${{ steps.fmt_check.outputs.outcome || steps.fmt_check.outcome }}
+      pre-commit: ${{ steps.pre_commit.outputs.outcome || steps.pre_commit.outcome }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && inputs.enable-commitlint && '0' || '1' }}
+      - name: Validate Tool Versions and Generate Hash
+        id: validate_versions
+        uses: $/.github/actions/validate-and-hash-tool-versions
+        with:
+          tools: "terraform tflint terraform-docs checkov conftest infracost commitlint pre-commit node"
+          install-tools: ${{ inputs.install-tools }}
+          node-version: ${{ inputs.node-version }}
+          terraform-version: ${{ inputs.terraform-version }}
+          tflint-version: ${{ inputs.tflint-version }}
+          terraform-docs-version: ${{ inputs.terraform-docs-version }}
+          checkov-version: ${{ inputs.checkov-version }}
+          conftest-version: ${{ inputs.conftest-version }}
+          infracost-version: ${{ inputs.infracost-version }}
+          commitlint-version: ${{ inputs.commitlint-version }}
+          pre-commit-version: ${{ inputs.pre-commit-version }}
+      - name: Install Terraform Tools
+        if: inputs.install-tools
+        uses: $/.github/actions/terraform-tools-install
+        with:
+          tools: ${{ steps.validate_versions.outputs.tools }}
+          enable-caching: ${{ inputs.enable-caching }}
+          node-version: ${{ steps.validate_versions.outputs.node }}
+          terraform-version: ${{ steps.validate_versions.outputs.terraform }}
+          tflint-version: ${{ steps.validate_versions.outputs.tflint }}
+          terraform-docs-version: ${{ steps.validate_versions.outputs.terraform-docs }}
+          checkov-version: ${{ steps.validate_versions.outputs.checkov }}
+          conftest-version: ${{ steps.validate_versions.outputs.conftest }}
+          infracost-version: ${{ steps.validate_versions.outputs.infracost }}
+          commitlint-version: ${{ steps.validate_versions.outputs.commitlint }}
+          pre-commit-version: ${{ steps.validate_versions.outputs.pre-commit }}
+          versions-hash: ${{ steps.validate_versions.outputs.versions-hash }}
+      - name: Verify Installed Tools (BYO Runner Only)
+        if: ${{ !inputs.install-tools }}
+        uses: $/.github/actions/verify-terraform-tools
+        with:
+          tools: ${{ steps.validate_versions.outputs.tools }}
+      - name: Commitlint (Pull Request Only)
+        id: commitlint
+        if: github.event_name == 'pull_request' && inputs.enable-commitlint
+        continue-on-error: true
+        uses: $/.github/actions/commitlint-check
+        with:
+          base-sha: ${{ github.event.pull_request.base.sha }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+          config-file: ${{ inputs.commitlint-config-file }}
+          output-file: commitlint_output.txt
+      - name: Terraform Format Check
+        id: fmt_check
+        continue-on-error: true
+        uses: $/.github/actions/terraform-format-check
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          output-file: fmt_check_output.txt
+      - name: GitHub App Login
+        id: github_app_login
+        if: ${{ !inputs.github-app-auth-pwsh }}
+        uses: $/.github/actions/github-app-login
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          owner: ${{ inputs.github-app-owner != '' && inputs.github-app-owner || github.repository_owner }}
+          repositories: ${{ inputs.github-repositories }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          permission-readonly: ${{ inputs.github-permission-readonly }}
+      - name: GitHub App Login (PowerShell)
+        id: github_app_login_pwsh
+        if: ${{ inputs.github-app-auth-pwsh }}
+        uses: $/.github/actions/github-app-login-pwsh
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          app-installation-id: ${{ secrets.GH_APP_INSTALLATION_ID }}
+          owner: ${{ inputs.github-app-owner != '' && inputs.github-app-owner || github.repository_owner }}
+          repositories: ${{ inputs.github-repositories }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          permission-readonly: ${{ inputs.github-permission-readonly }}
+      - name: Pre-Commit
+        id: pre_commit
+        continue-on-error: true
+        uses: $/.github/actions/pre-commit-check
+        with:
+          config-file: ${{ inputs.pre-commit-config-file }}
+          output-file: pre_commit_output.txt
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          continue-on-error: "true"
+          # Skipped as run per environment in matrix job below
+          skip: ${{ inputs.skip-pre-commit }}
+
+  shared:
+    name: Shared (${{ matrix.label }})
+    needs: [discover-environments, repository-checks]
+    if: >-
+      ${{
+        inputs.shared-working-directory != '' &&
+        (needs.repository-checks.result == 'success' || needs.repository-checks.result == 'skipped') &&
+        github.ref != format('refs/heads/{0}', github.event.repository.default_branch) &&
+        needs.discover-environments.outputs.has-shared-resources == 'true'
+      }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover-environments.outputs.shared-matrix) }}
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+      security-events: write
+      actions: read
+    uses: $/.github/workflows/terraform-validate-yaml-root-azure.yaml
+    secrets: inherit
+    with:
+      working-directory: ${{ inputs.shared-working-directory || inputs.working-directory }}
+      runs-on: ${{ inputs.runs-on }}
+      job-timeout-minutes: ${{ inputs.job-timeout-minutes }}
+      install-tools: ${{ inputs.install-tools }}
+      enable-caching: ${{ inputs.enable-caching }}
+      node-version: ${{ inputs.node-version }}
+      terraform-version: ${{ inputs.terraform-version }}
+      tflint-version: ${{ inputs.tflint-version }}
+      terraform-docs-version: ${{ inputs.terraform-docs-version }}
+      checkov-version: ${{ inputs.checkov-version }}
+      conftest-version: ${{ inputs.conftest-version }}
+      infracost-version: ${{ inputs.infracost-version }}
+      commitlint-version: ${{ inputs.commitlint-version }}
+      pre-commit-version: ${{ inputs.pre-commit-version }}
+      enable-terraform-state-check: false
+      terraform-common-var-file: ${{ inputs.terraform-common-var-file }}
+      terraform-parallelism: ${{ inputs.terraform-parallelism }}
+      terraform-log-level: ${{ inputs.terraform-log-level }}
+      tflint-config-file: ${{ inputs.tflint-config-file }}
+      checkov-config-file: ${{ inputs.checkov-config-file }}
+      upload-sarif: ${{ inputs.upload-sarif }}
+      enable-infracost: ${{ inputs.enable-infracost }}
+      github-app-owner: ${{ inputs.github-app-owner }}
+      github-repositories: ${{ inputs.github-repositories }}
+      github-permission-readonly: ${{ inputs.github-permission-readonly }}
+      github-app-auth-pwsh: ${{ inputs.github-app-auth-pwsh }}
+      plan-kind: shared
+      lock-id: ${{ inputs.lock-id }}
+      terraform-environment: ${{ matrix.environment }}
+      github-environment: ${{ format('plan-{0}', inputs.environment) }}
+      terraform-input-file: ${{ matrix.terraform_input_file }}
+      terraform-state-key: ${{ matrix.terraform_state_key }}
+      label: ${{ matrix.label }}
+      repository-commitlint: ${{ needs.repository-checks.outputs.commitlint }}
+      repository-pre-commit: ${{ needs.repository-checks.outputs.pre-commit }}
+      repository-fmt-check: ${{ needs.repository-checks.outputs.fmt-check }}
+
+  environment:
+    name: Env (${{ matrix.label }})
+    needs: [discover-environments, repository-checks]
+    # Discovery emits a sentinel entry when no environments are selected.
+    if: >-
+      ${{
+        always() &&
+        (needs.repository-checks.result == 'success' || needs.repository-checks.result == 'skipped') &&
+        github.ref != format('refs/heads/{0}', github.event.repository.default_branch) &&
+        needs.discover-environments.outputs.has-environments == 'true'
+      }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover-environments.outputs.matrix) }}
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+      security-events: write
+      actions: read
+    uses: $/.github/workflows/terraform-validate-yaml-root-azure.yaml
+    secrets: inherit
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      runs-on: ${{ inputs.runs-on }}
+      job-timeout-minutes: ${{ inputs.job-timeout-minutes }}
+      install-tools: ${{ inputs.install-tools }}
+      enable-caching: ${{ inputs.enable-caching }}
+      node-version: ${{ inputs.node-version }}
+      terraform-version: ${{ inputs.terraform-version }}
+      tflint-version: ${{ inputs.tflint-version }}
+      terraform-docs-version: ${{ inputs.terraform-docs-version }}
+      checkov-version: ${{ inputs.checkov-version }}
+      conftest-version: ${{ inputs.conftest-version }}
+      infracost-version: ${{ inputs.infracost-version }}
+      commitlint-version: ${{ inputs.commitlint-version }}
+      pre-commit-version: ${{ inputs.pre-commit-version }}
+      enable-terraform-state-check: ${{ inputs.enable-terraform-state-check }}
+      shared-working-directory: ${{ inputs.shared-working-directory }}
+      shared-terraform-state-key: ${{ matrix.shared_terraform_state_key }}
+      terraform-common-var-file: ${{ inputs.terraform-common-var-file }}
+      terraform-parallelism: ${{ inputs.terraform-parallelism }}
+      terraform-log-level: ${{ inputs.terraform-log-level }}
+      tflint-config-file: ${{ inputs.tflint-config-file }}
+      checkov-config-file: ${{ inputs.checkov-config-file }}
+      upload-sarif: ${{ inputs.upload-sarif }}
+      enable-infracost: ${{ inputs.enable-infracost }}
+      github-app-owner: ${{ inputs.github-app-owner }}
+      github-repositories: ${{ inputs.github-repositories }}
+      github-permission-readonly: ${{ inputs.github-permission-readonly }}
+      github-app-auth-pwsh: ${{ inputs.github-app-auth-pwsh }}
+      plan-kind: environment
+      lock-id: ${{ inputs.lock-id }}
+      terraform-environment: ${{ matrix.environment }}
+      github-environment: ${{ format('plan-{0}', inputs.environment) }}
+      terraform-input-file: ${{ matrix.terraform_input_file }}
+      terraform-state-key: ${{ matrix.terraform_state_key }}
+      label: ${{ matrix.label }}
+      repository-commitlint: ${{ needs.repository-checks.outputs.commitlint }}
+      repository-pre-commit: ${{ needs.repository-checks.outputs.pre-commit }}
+      repository-fmt-check: ${{ needs.repository-checks.outputs.fmt-check }}
+
+  publish-results:
+    name: Publish combined validation result
+    needs: [discover-environments, repository-checks, shared, environment]
+    if: always() && github.event_name == 'pull_request' && needs.discover-environments.outputs.has-environments == 'true'
+    runs-on: ${{ inputs.runs-on }}
+    environment: ${{ format('plan-{0}', inputs.environment) }}
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Download validation results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: validation-plan-outputs-*
+          path: validation-results
+          merge-multiple: false
+
+      - name: Post / Update Combined Comment
+        uses: $/.github/actions/terraform-validation-comment
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          environment: ${{ inputs.environment }}
+          artifacts-directory: validation-results

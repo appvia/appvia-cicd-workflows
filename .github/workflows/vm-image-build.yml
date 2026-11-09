@@ -1,0 +1,368 @@
+---
+name: VM Image Build
+
+on:
+  workflow_call:
+    inputs:
+      image-json:
+        description: JSON for one build from build_manifests/<id>.yml
+        required: true
+        type: string
+      delete-packer-vm-on-failure:
+        description: Delete packer VM on failure?
+        required: true
+        type: boolean
+      force-rebuild:
+        description: Force rebuild?
+        required: true
+        type: boolean
+      networking-mode:
+        description: VM networking for packer build + test VM deploy. public | private
+        required: false
+        type: string
+      private-network-name:
+        description: Name of the private network for the build and test VMs.
+        required: false
+        type: string
+        default: ""
+      private-subnet-name:
+        description: Name of the private subnet for the build and test VMs.
+        required: false
+        type: string
+        default: ""
+      private-network-resource-group-name:
+        description: Resource group containing the private network for the build and test VMs.
+        required: false
+        type: string
+        default: ""
+      runner-subnet-cidr:
+        description: >
+          CIDR of the subnet the CI runner reaches the test VM from. The test
+          VM's NSG only allows inbound management-port access from this
+          range — required by the Deny-MgmtPorts-From-Internet guardrail.
+        required: true
+        type: string
+      gallery-resource-group:
+        description: Resource group containing the Shared Image Gallery — resolved by the caller from vars.GALLERY_RESOURCE_GROUP
+        required: true
+        type: string
+      gallery-name:
+        description: Shared Image Gallery name — resolved by the caller from vars.GALLERY_NAME
+        required: true
+        type: string
+      gallery-subscription-id:
+        description: Subscription containing the Shared Image Gallery, when it differs from this build's own — resolved by the caller from vars.GALLERY_SUBSCRIPTION_ID. Empty defaults to this build's own subscription.
+        required: false
+        type: string
+        default: ""
+      pre-provisioned-gallery:
+        description: >-
+          Set when the target gallery and image definition are provisioned out-of-band (e.g. by vending) and the build identity can only manage image versions. The build then never creates the definition and fails fast if it is missing. Default false keeps create-if-missing.
+        required: false
+        type: boolean
+        default: false
+      installer-storage-account:
+        description: Name of the Azure Storage account holding installer files (e.g. MSIs) for this landing zone — resolved by the caller. Empty if no role in the image downloads installers.
+        required: false
+        type: string
+        default: ""
+      installer-container:
+        description: Blob container holding installer files. Empty uses the role's default.
+        required: false
+        type: string
+        default: ""
+      runs-on:
+        description: "Runner label."
+        required: false
+        default: "ubuntu-2404-2core"
+        type: string
+      job-timeout-minutes:
+        description: >-
+          Job timeout in minutes, applied to every job. Raise it for slow Azure resources: an Azure
+          Firewall and similar can take around forty-five minutes on its own.
+        required: false
+        default: 90
+        type: number
+      workflow-filename:
+        type: string
+        description: The filename of the workflow to trigger.
+        required: true
+
+      # --- Toolchain -----------------------------------------------------------
+      # Every tool version is a workflow_call input, not a baked-in env value, so a different
+      # consumer of this reusable workflow can override any of them without forking it. Renovate
+      # bumps the default here, the same convention terraform-plan-and-apply-azure.yaml uses for
+      # terraform-version/tflint-version.
+      yq-version:
+        description: "mikefarah/yq version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=mikefarah/yq extractVersion=^v(?<version>.*)$
+        default: "4.53.6"
+      yq-sha256:
+        description: >-
+          SHA-256 checksum of yq_linux_amd64 for yq-version. yq doesn't publish a standard
+          per-asset checksums file, so this is pinned directly — keep it paired with yq-version.
+        required: false
+        type: string
+        default: "c5f056448f973ae7d39b5401949648a78f2dc1947d6a8eb65be60d5c504b9385"
+      packer-version:
+        description: "hashicorp/packer version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=hashicorp/packer
+        default: "1.16.0"
+      cinc-auditor-version:
+        description: "cinc-project/auditor version to install (via omnitruck)."
+        required: false
+        type: string
+        # renovate: datasource=custom.cinc-auditor depName=cinc-auditor
+        default: "7.2.1"
+
+permissions:
+  id-token: write
+  contents: read
+  actions: write # lets trigger-dependents kick off image-pipeline.yml for dependent images
+
+# Belt-and-braces defense-in-depth: every current caller already sets its own concurrency group
+# around its matrix job, but this reusable workflow depending on every caller remembering to do
+# so is fragile — a future consumer (or a direct workflow_dispatch test run bypassing the
+# wrapping matrix) could reintroduce the read-then-increment version-allocation race. Never
+# cancels an in-flight build; a new run for the same image+environment queues behind it instead.
+concurrency:
+  group: vm-image-build-${{ fromJson(inputs.image-json).id }}-${{ fromJson(inputs.image-json).environment }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and Validate
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.job-timeout-minutes }}
+    environment: ${{ fromJson(inputs.image-json).environment }}-golden-image-deployment
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Build Tooling
+        uses: $/.github/actions/vm-image-install-build-tooling
+        with:
+          yq-version: ${{ inputs.yq-version }}
+          yq-sha256: ${{ inputs.yq-sha256 }}
+          packer-version: ${{ inputs.packer-version }}
+          cinc-auditor-version: ${{ inputs.cinc-auditor-version }}
+
+      - name: Azure Login
+        uses: $/.github/actions/azure-login
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - id: parse
+        name: Parse Image Metadata
+        uses: $/.github/actions/vm-image-parse-image-metadata
+        with:
+          image-json: ${{ inputs.image-json }}
+
+      - id: freshness
+        name: Check Image Freshness
+        uses: $/.github/actions/vm-image-check-image-freshness
+        with:
+          gallery-resource-group: ${{ inputs.gallery-resource-group }}
+          gallery-name: ${{ inputs.gallery-name }}
+          gallery-subscription-id: ${{ inputs.gallery-subscription-id }}
+          image-id: ${{ steps.parse.outputs.image-id }}
+          parent-type: ${{ steps.parse.outputs.parent-type }}
+          parent-publisher: ${{ steps.parse.outputs.parent-publisher }}
+          parent-offer: ${{ steps.parse.outputs.parent-offer }}
+          parent-sku: ${{ steps.parse.outputs.parent-sku }}
+          target-gallery-image-definition: ${{ steps.parse.outputs.target-gallery-image-definition }}
+          parent-gallery-image-definition: ${{ steps.parse.outputs.parent-gallery-image-definition }}
+          parent-gallery-version: ${{ steps.parse.outputs.parent-gallery-version }}
+
+      - id: content-hash
+        name: Compute Content Hash
+        uses: $/.github/actions/vm-image-compute-content-hash
+        with:
+          image-id: ${{ steps.parse.outputs.image-id }}
+          image-json: ${{ inputs.image-json }}
+
+      - id: decision
+        name: Decide Whether To Build
+        uses: $/.github/actions/vm-image-decide-should-build
+        with:
+          status: ${{ steps.freshness.outputs.status }}
+          force-rebuild: ${{ inputs.force-rebuild }}
+          image-id: ${{ steps.parse.outputs.image-id }}
+          current-content-hash: ${{ steps.content-hash.outputs.content-hash }}
+          last-content-hash: ${{ steps.freshness.outputs.last-content-hash }}
+
+      - name: Ensure Marketplace Terms Accepted
+        if: steps.decision.outputs.should-build == 'true'
+        uses: $/.github/actions/vm-image-ensure-marketplace-terms
+        with:
+          plan-required: ${{ steps.parse.outputs.plan-required }}
+          plan-name: ${{ steps.parse.outputs.plan-name }}
+          plan-product: ${{ steps.parse.outputs.plan-product }}
+          plan-publisher: ${{ steps.parse.outputs.plan-publisher }}
+
+      - name: Ensure Target Gallery Image Definition
+        if: steps.decision.outputs.should-build == 'true'
+        uses: $/.github/actions/vm-image-ensure-image-definition
+        with:
+          gallery-name: ${{ inputs.gallery-name }}
+          gallery-resource-group: ${{ inputs.gallery-resource-group }}
+          gallery-subscription-id: ${{ inputs.gallery-subscription-id }}
+          target-gallery-image-definition: ${{ steps.parse.outputs.target-gallery-image-definition }}
+          image-id: ${{ steps.parse.outputs.image-id }}
+          image-shortname: ${{ steps.parse.outputs.target-gallery-image-shortname }}
+          os-family: ${{ steps.parse.outputs.os-family }}
+          region: ${{ steps.parse.outputs.region }}
+          publisher: ${{ steps.parse.outputs.target-gallery-publisher }}
+          offer: ${{ steps.parse.outputs.target-gallery-offer }}
+          sku: ${{ steps.parse.outputs.target-gallery-sku }}
+          hyper-v-generation: ${{ steps.parse.outputs.target-gallery-hyper-v-generation }}
+          tags-json: ${{ steps.parse.outputs.tags-json }}
+          plan-required: ${{ steps.parse.outputs.plan-required }}
+          plan-name: ${{ steps.parse.outputs.plan-name }}
+          plan-product: ${{ steps.parse.outputs.plan-product }}
+          plan-publisher: ${{ steps.parse.outputs.plan-publisher }}
+          pre-provisioned: ${{ inputs.pre-provisioned-gallery }}
+
+      - name: Setup Ansible
+        if: steps.decision.outputs.should-build == 'true'
+        uses: $/.github/actions/vm-image-setup-ansible
+
+      - id: version
+        name: Compute Image Version
+        if: steps.decision.outputs.should-build == 'true'
+        uses: $/.github/actions/vm-image-compute-image-version
+        with:
+          gallery-resource-group: ${{ inputs.gallery-resource-group }}
+          gallery-name: ${{ inputs.gallery-name }}
+          target-gallery-image-definition: ${{ steps.parse.outputs.target-gallery-image-definition }}
+          version-major: ${{ steps.parse.outputs.version-major }}
+          version-minor: ${{ steps.parse.outputs.version-minor }}
+
+      - id: vars
+        name: Generate Packer Vars
+        if: steps.decision.outputs.should-build == 'true'
+        uses: $/.github/actions/vm-image-packer-generate-vars
+        with:
+          parent-type: ${{ steps.parse.outputs.parent-type }}
+          image-id: ${{ steps.parse.outputs.image-id }}
+          os-family: ${{ steps.parse.outputs.os-family }}
+          gallery-name: ${{ inputs.gallery-name }}
+          gallery-resource-group: ${{ inputs.gallery-resource-group }}
+          gallery-subscription-id: ${{ inputs.gallery-subscription-id }}
+          target-gallery-image-definition: ${{ steps.parse.outputs.target-gallery-image-definition }}
+          replication-locations-json: ${{ steps.parse.outputs.replication-locations-json }}
+          region: ${{ steps.parse.outputs.region }}
+          parent-publisher: ${{ steps.parse.outputs.parent-publisher }}
+          parent-offer: ${{ steps.parse.outputs.parent-offer }}
+          parent-sku: ${{ steps.parse.outputs.parent-sku }}
+          parent-marketplace-version: ${{ steps.parse.outputs.parent-marketplace-version }}
+          parent-gallery-image-definition: ${{ steps.parse.outputs.parent-gallery-image-definition }}
+          parent-gallery-version: ${{ steps.parse.outputs.parent-gallery-version }}
+          plan-name: ${{ steps.parse.outputs.plan-name }}
+          plan-product: ${{ steps.parse.outputs.plan-product }}
+          plan-publisher: ${{ steps.parse.outputs.plan-publisher }}
+          vm-size: ${{ steps.parse.outputs.vm-size }}
+          winrm-bootstrap: ${{ steps.parse.outputs.winrm-bootstrap }}
+          tags-json: ${{ steps.parse.outputs.tags-json }}
+          ansible-roles-json: ${{ steps.parse.outputs.ansible-roles-json }}
+          ansible-vars-file: ${{ steps.parse.outputs.ansible-vars-file }}
+          installer-storage-account: ${{ inputs.installer-storage-account }}
+          installer-container: ${{ inputs.installer-container }}
+          image-build-version: ${{ steps.version.outputs.version }}
+          parent-version: ${{ steps.freshness.outputs.parent-version }}
+          content-hash: ${{ steps.content-hash.outputs.content-hash }}
+          networking-mode: ${{ inputs.networking-mode }}
+          private-network-name: ${{ inputs.private-network-name }}
+          private-subnet-name: ${{ inputs.private-subnet-name }}
+          private-network-resource-group-name: ${{ inputs.private-network-resource-group-name }}
+
+      - id: build
+        name: Packer Build
+        if: steps.decision.outputs.should-build == 'true'
+        uses: $/.github/actions/vm-image-packer-build
+        with:
+          template-dir: ${{ steps.vars.outputs.template-dir }}
+          pkrvars-file: ${{ steps.vars.outputs.pkrvars-file }}
+          image-build-version: ${{ steps.version.outputs.version }}
+          delete-packer-vm-on-failure: ${{ inputs.delete-packer-vm-on-failure }}
+          ansible-secret-env-json: ${{ steps.parse.outputs.ansible-secret-env-json }}
+          secrets-json: ${{ toJSON(secrets) }}
+
+      - id: deploy-vm
+        name: Deploy Test VM
+        if: steps.decision.outputs.should-build == 'true'
+        uses: $/.github/actions/vm-image-deploy-test-vm
+        with:
+          image-id: ${{ steps.parse.outputs.image-id }}
+          environment: ${{ steps.parse.outputs.environment }}
+          os-family: ${{ steps.parse.outputs.os-family }}
+          gallery-name: ${{ inputs.gallery-name }}
+          gallery-resource-group: ${{ inputs.gallery-resource-group }}
+          gallery-subscription-id: ${{ inputs.gallery-subscription-id }}
+          target-gallery-image-definition: ${{ steps.parse.outputs.target-gallery-image-definition }}
+          vm-size: ${{ steps.parse.outputs.vm-size || 'Standard_D4s_v7' }}
+          winrm-bootstrap: ${{ steps.parse.outputs.winrm-bootstrap }}
+          deny-internet-on-test-vm: ${{ steps.parse.outputs.deny-internet-on-test-vm }}
+          plan-required: ${{ steps.parse.outputs.plan-required }}
+          plan-name: ${{ steps.parse.outputs.plan-name }}
+          plan-product: ${{ steps.parse.outputs.plan-product }}
+          plan-publisher: ${{ steps.parse.outputs.plan-publisher }}
+          tags-json: ${{ steps.parse.outputs.tags-json }}
+          image-version: ${{ steps.build.outputs.image-version }}
+          networking-mode: ${{ inputs.networking-mode }}
+          location: ${{ steps.parse.outputs.region || 'uksouth' }}
+          private-network-name: ${{ inputs.private-network-name }}
+          private-subnet-name: ${{ inputs.private-subnet-name }}
+          private-network-resource-group-name: ${{ inputs.private-network-resource-group-name }}
+          runner-subnet-cidr: ${{ inputs.runner-subnet-cidr }}
+
+      - id: cinc-tests
+        name: Run Cinc Auditor Tests
+        if: steps.decision.outputs.should-build == 'true'
+        uses: $/.github/actions/vm-image-run-cinc-auditor-tests
+        with:
+          os-family: ${{ steps.parse.outputs.os-family }}
+          host: ${{ steps.deploy-vm.outputs.host }}
+          admin-username: ${{ steps.deploy-vm.outputs.admin-username }}
+          admin-password: ${{ steps.deploy-vm.outputs.admin-password }}
+          cinc-tests-json: ${{ steps.parse.outputs.cinc-tests-json }}
+          profile-sources-file: cinc-auditor/remote-profile-sources.yml
+          results-directory: ${{ runner.temp }}/cinc-auditor-results
+
+      - name: Upload Cinc Auditor Results
+        if: always() && steps.decision.outputs.should-build == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cinc-auditor-results-${{ steps.parse.outputs.image-id }}-${{ steps.parse.outputs.environment }}
+          path: ${{ runner.temp }}/cinc-auditor-results/*.json
+          if-no-files-found: ignore
+
+      - name: Teardown Test VM
+        if: always() && steps.deploy-vm.outcome != 'skipped'
+        uses: $/.github/actions/vm-image-teardown-test-vm
+        with:
+          resource-group: ${{ steps.deploy-vm.outputs.resource-group }}
+
+      - name: Clean Up Failed Image Version
+        if: failure() && steps.decision.outputs.should-build == 'true'
+        uses: $/.github/actions/vm-image-cleanup-failed-image-version
+        with:
+          gallery-name: ${{ inputs.gallery-name }}
+          gallery-resource-group: ${{ inputs.gallery-resource-group }}
+          gallery-subscription-id: ${{ inputs.gallery-subscription-id }}
+          target-gallery-image-definition: ${{ steps.parse.outputs.target-gallery-image-definition }}
+          image-version: ${{ steps.version.outputs.version }}
+
+      - name: Trigger Dependent Image Builds
+        if: steps.decision.outputs.should-build == 'true'
+        uses: $/.github/actions/vm-image-trigger-dependents
+        with:
+          target-gallery-image-shortname: ${{ steps.parse.outputs.target-gallery-image-shortname }}
+          environment: ${{ fromJson(inputs.image-json).environment }}
+          workflow-filename: ${{ inputs.workflow-filename }}

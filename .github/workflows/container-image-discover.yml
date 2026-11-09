@@ -1,0 +1,83 @@
+---
+name: VM Image Build
+
+on:
+  workflow_call:
+    inputs:
+      # --- Environment and location ------------------------------------------
+      environment:
+        description: >-
+          The Terraform environment to plan and apply, for example "dev". Selects the var-file and
+          the default state key. To cover several environments, fan out with strategy.matrix on the
+          calling job.
+        required: true
+        type: string
+
+      # --- Runner ------------------------------------------------------------
+      runs-on:
+        description: "Runner label."
+        required: false
+        default: "ubuntu-2404-2core"
+        type: string
+
+      # --- Image ID ------------------------------------------------------------
+      image_id:
+        description: Manifest filename to build, e.g. runner-terraform (.yml/.yaml suffix optional; blank = build every image)
+        required: false
+        default: ""
+        type: string
+
+      # --- Toolchain -----------------------------------------------------------
+      hadolint-version:
+        description: "hadolint version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=hadolint/hadolint extractVersion=^v(?<version>.*)$
+        default: "2.15.1"
+      check-jsonschema-version:
+        description: "check-jsonschema version to install."
+        required: false
+        type: string
+        # renovate: datasource=pypi depName=check-jsonschema
+        default: "0.37.2"
+    outputs:
+      matrix: ${{ jobs.discover-builds.outputs.matrix }}
+
+permissions:
+  id-token: write
+  contents: read
+  actions: write # lets trigger-dependents kick off image-pipeline.yml for dependent images
+
+jobs:
+  discover-builds:
+    name: Discover Builds
+    runs-on: ${{ inputs.runs-on }}
+    environment: discover
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - id: checkout
+        name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - id: install-tooling
+        name: Install Build Tooling
+        uses: $/.github/actions/container-image-install-build-tooling@main
+        with:
+          # renovate: datasource=github-releases depName=hadolint/hadolint extractVersion=^v(?<version>.*)$
+          hadolint-version: ${{ inputs.hadolint-version }}
+
+      - id: validate-config
+        name: Validate Image Config
+        uses: $/.github/actions/container-image-validate-image-config@main
+        with:
+          # renovate: datasource=pypi depName=check-jsonschema
+          check-jsonschema-version: ${{ inputs.check-jsonschema-version }}
+
+      - id: matrix
+        name: Compute Build Matrix
+        uses: $/.github/actions/container-image-compute-build-matrix@main
+        with:
+          image-id: ${{ inputs.image_id }}
+          environment: ${{ inputs.environment }}

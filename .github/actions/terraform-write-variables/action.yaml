@@ -1,0 +1,52 @@
+---
+name: "Write Terraform variables"
+description: >-
+  Pass Terraform input variables from a GitHub context (secrets or variables) through to
+  Terraform. Every TF_VAR_* entry is mapped onto the job environment as supplied and with a
+  lower-case remainder (GitHub upper-cases names), and the TERRAFORM_VARIABLES_JSON entry (if
+  present) is written to an auto-loaded tfvars.json file. Terraform loads auto files in lexical
+  order and the last one wins, so call once per source with a distinct, numbered file-name that
+  sorts in the order of increasing priority (variables before secrets).
+
+inputs:
+  working-directory:
+    description: "Directory holding the root module."
+    required: true
+  variables-json:
+    description: >-
+      The serialised context, supplied by the caller as toJSON(secrets) or toJSON(vars). Keys
+      beginning with TF_VAR_ and the TERRAFORM_VARIABLES_JSON key are read; everything else is
+      ignored.
+    required: true
+  file-name:
+    description: >-
+      Name of the auto-loaded file written for TERRAFORM_VARIABLES_JSON, relative to
+      working-directory. Must end in .auto.tfvars.json. Terraform applies auto-loaded files in
+      lexical order, so use distinct names per source.
+    required: false
+    default: "20-github-secrets.auto.tfvars.json"
+  mask-values:
+    description: "Register every value as a log mask. Set to true for secrets."
+    required: false
+    default: "false"
+
+outputs:
+  exported:
+    description: "Space-separated list of the Terraform variable names exported from TF_VAR_* entries."
+    value: ${{ steps.write.outputs.exported }}
+  file:
+    description: "Name of the file written, relative to working-directory. Empty when none was written."
+    value: ${{ steps.write.outputs.file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Write Terraform variables
+      id: write
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working-directory }}
+        CONTEXT_JSON: ${{ inputs.variables-json }}
+        FILE_NAME: ${{ inputs.file-name }}
+        MASK_VALUES: ${{ inputs.mask-values }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/write-variables.sh"

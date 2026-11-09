@@ -1,0 +1,235 @@
+name: "Deploy Test VM"
+description: >
+  Stands up a throwaway test VM from the image packer-build just captured, so
+  acceptance and compliance tests can be run post-generalization boot.
+
+inputs:
+  deny-internet-on-test-vm:
+    description: Deny Internet service-tag egress before first boot; does not block private proxies
+    default: "false"
+  image-id:
+    required: true
+  environment:
+    description: Resolved dev/prd value (parse-image-metadata's environment output) — used only for the test RG's name
+    required: true
+  os-family:
+    required: true
+  gallery-subscription-id:
+    description: Subscription ID containing the Azure Compute Gallery
+    required: true
+  gallery-resource-group:
+    description: Resource group containing the Azure Compute Gallery
+    required: true
+  gallery-name:
+    description: Name of the Azure Compute Gallery
+    required: true
+  target-gallery-image-definition:
+    required: true
+  vm-size:
+    description: parse-image-metadata's vm-size (already defaulted to Standard_D4s_v7)
+    required: true
+  winrm-bootstrap:
+    description: parse-image-metadata's winrm-bootstrap ("true"/"false", already defaulted)
+    required: true
+  plan-required:
+    description: parse-image-metadata's plan-required ("true"/"false")
+    required: true
+  plan-name:
+    default: ""
+  plan-product:
+    default: ""
+  plan-publisher:
+    default: ""
+  tags-json:
+    description: Compact JSON object of manifest tags (parse-image-metadata's tags-json output)
+    required: true
+  image-version:
+    required: true
+  networking-mode:
+    description: Public or private access. Note private will need an runner with private network access
+  location:
+    description: The Azure location to build the temporary VM in
+  private-network-name:
+    description: Virtual network containing the subnet (networking-mode=private only)
+    default: ""
+  private-subnet-name:
+    description: Subnet to attach the test VM to (networking-mode=private only)
+    default: ""
+  private-network-resource-group-name:
+    description: Resource group containing private-network-name (networking-mode=private only)
+    default: ""
+  runner-subnet-cidr:
+    description: >
+      CIDR of the subnet the CI runner reaches this VM from (e.g. dev
+      10.176.5.0/25, prd 10.177.5.0/25). The test VM's NSG only allows
+      inbound management-port access (SSH/RDP/WinRM) from this range —
+      required so the NSG complies with the Deny-MgmtPorts-From-Internet
+      guardrail, which denies any NSG rule permitting management ports from
+      the Internet.
+    required: true
+
+outputs:
+  resource-group:
+    description: Test RG — pass to teardown-test-vm
+    value: ${{ steps.deploy.outputs.resource-group }}
+  host:
+    description: Public IP (networking-mode=public) or private IP (networking-mode=private)
+    value: ${{ steps.deploy.outputs.host }}
+  admin-username:
+    value: ${{ steps.deploy.outputs.admin-username }}
+  admin-password:
+    value: ${{ steps.deploy.outputs.admin-password }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: deploy
+      name: Deploy Test VM
+      shell: bash
+      env:
+        IMAGE_ID: ${{ inputs.image-id }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        OS_FAMILY: ${{ inputs.os-family }}
+        GALLERY_SUBSCRIPTION_ID: ${{ inputs.gallery-subscription-id }}
+        GALLERY_RESOURCE_GROUP: ${{ inputs.gallery-resource-group }}
+        GALLERY_NAME: ${{ inputs.gallery-name }}
+        TARGET_GALLERY_IMAGE_DEFINITION: ${{ inputs.target-gallery-image-definition }}
+        VM_SIZE: ${{ inputs.vm-size }}
+        WINRM_BOOTSTRAP: ${{ inputs.winrm-bootstrap }}
+        DENY_INTERNET_ON_TEST_VM: ${{ inputs.deny-internet-on-test-vm }}
+        PLAN_REQUIRED: ${{ inputs.plan-required }}
+        PLAN_NAME: ${{ inputs.plan-name }}
+        PLAN_PRODUCT: ${{ inputs.plan-product }}
+        PLAN_PUBLISHER: ${{ inputs.plan-publisher }}
+        TAGS_JSON: ${{ inputs.tags-json }}
+        IMAGE_VERSION: ${{ inputs.image-version }}
+        NETWORKING_MODE: ${{ inputs.networking-mode }}
+        LOCATION: ${{ inputs.location }}
+        PRIVATE_NETWORK_NAME: ${{ inputs.private-network-name }}
+        PRIVATE_SUBNET_NAME: ${{ inputs.private-subnet-name }}
+        PRIVATE_NETWORK_RESOURCE_GROUP_NAME: ${{ inputs.private-network-resource-group-name }}
+        RUNNER_SUBNET_CIDR: ${{ inputs.runner-subnet-cidr }}
+      run: |
+        set -euo pipefail
+        image_id="$IMAGE_ID"
+        environment="$ENVIRONMENT"
+        os_family="$OS_FAMILY"
+        gallery_sub_id="$GALLERY_SUBSCRIPTION_ID"
+        gallery_rg="$GALLERY_RESOURCE_GROUP"
+        gallery_name="$GALLERY_NAME"
+        image_definition="$TARGET_GALLERY_IMAGE_DEFINITION"
+        vm_size="$VM_SIZE"
+        winrm_bootstrap="$WINRM_BOOTSTRAP"
+
+        # Plans required for certain marketplace images, and gallery images based on those
+        plan_required="$PLAN_REQUIRED"
+        plan_name="$PLAN_NAME"
+        plan_product="$PLAN_PRODUCT"
+        plan_publisher="$PLAN_PUBLISHER"
+
+        runner_subnet_cidr="$RUNNER_SUBNET_CIDR"
+
+        rg="rg-platform-golden-image-validation-${environment}-${image_id}-${GITHUB_RUN_ID}"
+
+        tags_json="$TAGS_JSON"
+        tags=()
+        while IFS=$'\t' read -r tag_key tag_value; do
+          tags+=("${tag_key}=${tag_value}")
+        done < <(echo "$tags_json" | jq -r 'to_entries[] | [.key, .value] | @tsv')
+
+        # Emit before any Azure call so teardown can clean up after a partial failure. Tags are
+        # assembled above so the RG itself gets tagged like every other resource this action
+        # creates, instead of being the one untagged resource.
+        echo "resource-group=${rg}" >>"$GITHUB_OUTPUT"
+        az group create --name "$rg" --location "$LOCATION" --tags "${tags[@]}" >/dev/null
+
+        # 1. Pre-create explicit NSG
+        nsg_name="nsg-test-vm"
+        az network nsg create --resource-group "$rg" --name "$nsg_name" --location "$LOCATION" --tags "${tags[@]}" >/dev/null
+
+        if [[ "$DENY_INTERNET_ON_TEST_VM" == "true" ]]; then
+          # this may cause challenges with future validation tasks and may need revisiting
+          # required to prevent software such as Crowdstrike Falcon from registering on a throwaway VM
+          az network nsg rule create \
+            --resource-group "$rg" --nsg-name "$nsg_name" \
+            --name DenyTestVmInternetEgress --priority 100 \
+            --direction Outbound --access Deny --protocol '*' \
+            --source-address-prefixes '*' --source-port-ranges '*' \
+            --destination-address-prefixes Internet --destination-port-ranges '*' >/dev/null
+        fi
+
+        # 2. Add compliant management access rules prior to VM deployment
+        if [[ "$os_family" == "windows" ]]; then
+          az network nsg rule create \
+            --resource-group "$rg" --nsg-name "$nsg_name" \
+            --name AllowRdpInbound --priority 890 \
+            --direction Inbound --access Allow --protocol Tcp \
+            --source-address-prefixes "$runner_subnet_cidr" \
+            --destination-port-ranges 3389 >/dev/null
+
+          az network nsg rule create \
+            --resource-group "$rg" --nsg-name "$nsg_name" \
+            --name AllowWinRmHttpsInbound --priority 900 \
+            --direction Inbound --access Allow --protocol Tcp \
+            --source-address-prefixes "$runner_subnet_cidr" \
+            --destination-port-ranges 5986 >/dev/null
+        else
+          az network nsg rule create \
+            --resource-group "$rg" --nsg-name "$nsg_name" \
+            --name AllowSshInbound --priority 900 \
+            --direction Inbound --access Allow --protocol Tcp \
+            --source-address-prefixes "$runner_subnet_cidr" \
+            --destination-port-ranges 22 >/dev/null
+        fi
+
+        image_id_arg="/subscriptions/${gallery_sub_id}/resourceGroups/${gallery_rg}/providers/Microsoft.Compute/galleries/${gallery_name}/images/${image_definition}/versions/${IMAGE_VERSION}"
+
+        # Pass the pre-configured NSG directly to az vm create
+        common_args=(--resource-group "$rg" --name vm --image "$image_id_arg" --encryption-at-host true --size "$vm_size" --tags "${tags[@]}" --nsg "$nsg_name")
+        if [[ "$NETWORKING_MODE" == "private" ]]; then
+          subnet_id="$(az network vnet subnet show \
+            --resource-group "$PRIVATE_NETWORK_RESOURCE_GROUP_NAME" \
+            --vnet-name "$PRIVATE_NETWORK_NAME" \
+            --name "$PRIVATE_SUBNET_NAME" \
+            --query id -o tsv)"
+          common_args+=(--subnet "$subnet_id" --public-ip-address "")
+        fi
+        if [[ "$plan_required" == "true" ]]; then
+          common_args+=(--plan-name "$plan_name" --plan-product "$plan_product" --plan-publisher "$plan_publisher")
+        fi
+
+        admin_username="tester"
+        admin_password="$(openssl rand -base64 24)"
+
+        if [[ "$os_family" == "windows" ]]; then
+          windows_create_args=(--admin-username "$admin_username" --admin-password "$admin_password")
+          if [[ "$winrm_bootstrap" == "true" ]]; then
+            windows_create_args+=(--custom-data scripts/bootstrap-winrm.ps1)
+          fi
+
+          az vm create "${common_args[@]}" "${windows_create_args[@]}" >/dev/null
+
+          if [[ "$winrm_bootstrap" == "true" ]]; then
+            az vm extension set \
+              --resource-group "$rg" --vm-name vm \
+              --name CustomScriptExtension --publisher Microsoft.Compute \
+              --settings '{"commandToExecute": "powershell -ExecutionPolicy Unrestricted -NoProfile -NonInteractive -Command \"Copy-Item C:\\AzureData\\CustomData.bin C:\\Windows\\Temp\\bootstrap-winrm.ps1 -Force; . C:\\Windows\\Temp\\bootstrap-winrm.ps1\""}' \
+              >/dev/null
+          fi
+        else
+          az vm create "${common_args[@]}" \
+            --admin-username "$admin_username" --generate-ssh-keys >/dev/null
+        fi
+
+        if [[ "$NETWORKING_MODE" == "private" ]]; then
+          host="$(az vm list-ip-addresses --resource-group "$rg" --name vm --query "[0].virtualMachine.network.privateIpAddresses[0]" -o tsv)"
+        else
+          host="$(az vm list-ip-addresses --resource-group "$rg" --name vm --query "[0].virtualMachine.network.publicIpAddresses[0].ipAddress" -o tsv)"
+        fi
+
+        echo "::add-mask::${admin_password}"
+        {
+          echo "host=${host}"
+          echo "admin-username=${admin_username}"
+          echo "admin-password=${admin_password}"
+        } >>"$GITHUB_OUTPUT"

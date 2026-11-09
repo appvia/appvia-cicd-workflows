@@ -1,0 +1,71 @@
+name: "Clean Up Failed Image Version"
+description: >
+  Deletes a Shared Image Gallery image version left behind by a failed
+  pipeline run. Where in the pipeline the failure happened decides whether
+  the version was ever published at all (a packer-build failure may leave
+  nothing, a partial capture, or a fully-published version that only later
+  failed acceptance/compliance) — so this checks for it rather than
+  assuming, and is a no-op if it's missing. Call with if: failure() so a
+  failed run never leaves a broken or untested image version for
+  check-image-freshness or a dependent build to pick up next time.
+
+inputs:
+  gallery-subscription-id:
+    description: Subscription ID containing the Azure Compute Gallery
+    required: true
+  gallery-resource-group:
+    description: Resource group containing the Azure Compute Gallery
+    required: true
+  gallery-name:
+    description: Name of the Azure Compute Gallery
+    required: true
+  target-gallery-image-definition:
+    required: true
+  image-version:
+    description: >
+      The version this run attempted to publish (packer-build's
+      computed-version output). May be empty when the failure happened
+      before a version was even computed — that's a valid no-op, not an
+      error.
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Delete Failed Image Version
+      shell: bash
+      env:
+        GALLERY_SUBSCRIPTION_ID: ${{ inputs.gallery-subscription-id }}
+        GALLERY_RESOURCE_GROUP: ${{ inputs.gallery-resource-group }}
+        GALLERY_NAME: ${{ inputs.gallery-name }}
+        TARGET_GALLERY_IMAGE_DEFINITION: ${{ inputs.target-gallery-image-definition }}
+        IMAGE_VERSION: ${{ inputs.image-version }}
+      run: |
+        set -euo pipefail
+        version="$IMAGE_VERSION"
+        if [[ -z "$version" ]]; then
+          echo "No image version was computed for this run — nothing to clean up."
+          exit 0
+        fi
+
+        if existing="$(az sig image-version show \
+          --subscription "$GALLERY_SUBSCRIPTION_ID" \
+          --resource-group "$GALLERY_RESOURCE_GROUP" \
+          --gallery-name "$GALLERY_NAME" \
+          --gallery-image-definition "$TARGET_GALLERY_IMAGE_DEFINITION" \
+          --gallery-image-version "$version" \
+          -o json 2>&1)"; then
+          echo "::warning::Pipeline failed after publishing $TARGET_GALLERY_IMAGE_DEFINITION version ${version} — deleting it."
+          az sig image-version delete \
+            --subscription "$GALLERY_SUBSCRIPTION_ID" \
+            --resource-group "$GALLERY_RESOURCE_GROUP" \
+            --gallery-name "$GALLERY_NAME" \
+            --gallery-image-definition "$TARGET_GALLERY_IMAGE_DEFINITION" \
+            --gallery-image-version "$version"
+        elif [[ "$existing" == *"was not found"* || "$existing" == *"ResourceNotFound"* ]]; then
+          echo "$TARGET_GALLERY_IMAGE_DEFINITION version ${version} was never published — nothing to clean up."
+        else
+          echo "::error::az sig image-version show failed while checking $TARGET_GALLERY_IMAGE_DEFINITION version ${version}:" >&2
+          echo "$existing" >&2
+          exit 1
+        fi

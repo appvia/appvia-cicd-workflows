@@ -1,0 +1,160 @@
+---
+name: "Check Image Freshness"
+description: Resolve the parent's current digest and this image's last-published state, without pulling either
+
+inputs:
+  parent-kind:
+    required: true
+  parent-repo:
+    required: true
+  target-repo:
+    required: true
+  source-acr-name:
+    description: ACR to look up the parent (internal-kind) digest in. Login server is always derived as <acr-name>.azurecr.io.
+    required: true
+  target-acr-name:
+    description: ACR this image publishes to, used to check its own last-published state. Login server is always derived as <acr-name>.azurecr.io.
+    required: true
+
+outputs:
+  status:
+    description: ok | parent-not-ready
+    value: ${{ steps.check.outputs.status }}
+  repo-exists:
+    value: ${{ steps.check.outputs.repo-exists }}
+  parent-digest:
+    value: ${{ steps.check.outputs.parent-digest }}
+  parent-ref:
+    description: '<repo>@<digest>, ready to pass as --build-arg PARENT_IMAGE'
+    value: ${{ steps.check.outputs.parent-ref }}
+  last-base-digest:
+    value: ${{ steps.check.outputs.last-base-digest }}
+  last-content-hash:
+    value: ${{ steps.check.outputs.last-content-hash }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: check
+      name: Check Freshness
+      shell: bash
+      env:
+        PARENT_KIND: ${{ inputs.parent-kind }}
+        PARENT_REPO: ${{ inputs.parent-repo }}
+        TARGET_REPO: ${{ inputs.target-repo }}
+        SOURCE_ACR_NAME: ${{ inputs.source-acr-name }}
+        TARGET_ACR_NAME: ${{ inputs.target-acr-name }}
+      run: |
+        set -euo pipefail
+
+        # notation signs by pushing an OCI index under a fallback "referrers" tag literally
+        # named sha256-<digest-of-the-signed-manifest> (used when the registry client doesn't
+        # rely on the native OCI 1.1 Referrers API). That tag is newer than the real version
+        # tag it signs, so `--orderby time_desc --top 1` alone picks the signature wrapper
+        # instead of the actual published image. Filter those out before taking the latest.
+        # az acr repository show-tags's own exit status is checked (and its stderr surfaced)
+        # before piping its output through grep/head, mirroring the crane branch below — a
+        # transient az failure (auth, throttling, outage) must abort the script, not be
+        # silently treated as "no tags" alongside a genuinely empty-but-successful response.
+        latest_real_tag() {
+          local raw
+          if ! raw=$(az acr repository show-tags --name "$1" --repository "$2" --orderby time_desc --output tsv 2>&1); then
+            echo "::error::az acr repository show-tags failed for $1/$2:" >&2
+            echo "$raw" >&2
+            return 1
+          fi
+          printf '%s\n' "$raw" | grep -vE '^sha256-[0-9a-f]{64}$' | head -n1 || true
+        }
+
+        echo "Parent kind: ${PARENT_KIND} (${PARENT_REPO})"
+
+        if [ "$PARENT_KIND" = "internal" ]; then
+          parent_full_repo="${SOURCE_ACR_NAME}.azurecr.io/${PARENT_REPO}"
+          if ! az acr repository show --name "$SOURCE_ACR_NAME" --repository "$PARENT_REPO" >/dev/null 2>&1; then
+            echo "::notice::Parent repository ${PARENT_REPO} does not exist yet in ACR — parent-not-ready"
+            echo "status=parent-not-ready" >> "$GITHUB_OUTPUT"
+            echo "repo-exists=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          parent_tag=$(latest_real_tag "$SOURCE_ACR_NAME" "$PARENT_REPO")
+          if [ -z "$parent_tag" ]; then
+            echo "::notice::Parent repository ${PARENT_REPO} exists but has no published (non-signature) tags — parent-not-ready"
+            echo "status=parent-not-ready" >> "$GITHUB_OUTPUT"
+            echo "repo-exists=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Resolved parent tag: $parent_tag"
+          parent_ref="${parent_full_repo}:${parent_tag}"
+        else
+          # Upstream: we don't pin to any particular branch for dynamic updates.
+          # A rebuild only fires when a genuinely new release appears, and moving to a new
+          # major/minor branch happens automatically rather than needing a manifest edit.
+          #
+          # crane's own exit status is checked (and its stderr surfaced) before piping its
+          # output through grep/sort/tail: with `set -euo pipefail`, a `crane ls` failure
+          # (auth, network, rate-limit) produces empty output, grep then exits 1 on the empty
+          # input, and pipefail propagates that as the pipeline's status — aborting the script
+          # via `set -e` with no diagnostic. Separating the two avoids that silent failure mode.
+          if ! crane_output=$(crane ls "$PARENT_REPO" 2>&1); then
+            echo "::error::crane ls failed for ${PARENT_REPO}:"
+            echo "$crane_output"
+            exit 1
+          fi
+          latest_tag=$(printf '%s\n' "$crane_output" \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -t. -k1,1n -k2,2n -k3,3n \
+            | tail -n1 || true)
+
+          if [ -z "$latest_tag" ]; then
+            echo "::notice::No semver-tagged release found upstream for ${PARENT_REPO} — parent-not-ready"
+            echo "status=parent-not-ready" >> "$GITHUB_OUTPUT"
+            echo "repo-exists=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Latest upstream semver tag: $latest_tag"
+          parent_ref="${PARENT_REPO}:${latest_tag}"
+        fi
+
+        echo "status=ok" >> "$GITHUB_OUTPUT"
+        parent_digest=$(docker buildx imagetools inspect "$parent_ref" --format '{{json .Manifest.Digest}}' | tr -d '"')
+        echo "Parent digest: $parent_digest"
+        echo "parent-digest=$parent_digest" >> "$GITHUB_OUTPUT"
+        echo "parent-ref=${parent_ref%%:*}@${parent_digest}" >> "$GITHUB_OUTPUT"
+
+        if ! az acr repository show --name "$TARGET_ACR_NAME" --repository "$TARGET_REPO" >/dev/null 2>&1; then
+          echo "Target repository ${TARGET_REPO} does not exist yet in ACR — first build"
+          echo "repo-exists=false" >> "$GITHUB_OUTPUT"
+          echo "last-base-digest=" >> "$GITHUB_OUTPUT"
+          echo "last-content-hash=" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        last_tag=$(latest_real_tag "$TARGET_ACR_NAME" "$TARGET_REPO")
+
+        # A repo can still exist with zero (real) tags, e.g. manual intervention —
+        # cleanup-failed-publish itself now deletes the whole manifest on failure, not
+        # just the tag. Treat a tagless repo the same as the repo not existing — there's
+        # no valid prior publish to compare against.
+        if [ -z "$last_tag" ]; then
+          echo "Target repository ${TARGET_REPO} exists but has no published tags — treating as first build"
+          echo "repo-exists=false" >> "$GITHUB_OUTPUT"
+          echo "last-base-digest=" >> "$GITHUB_OUTPUT"
+          echo "last-content-hash=" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "repo-exists=true" >> "$GITHUB_OUTPUT"
+        echo "Last published tag: $last_tag"
+
+        last_ref="${TARGET_ACR_NAME}.azurecr.io/${TARGET_REPO}:${last_tag}"
+
+        # buildx-build's --label flags land in the image config (Config.Labels), not manifest
+        # annotations — our manifests are plain Docker Schema2 anyway, which has no annotations
+        # concept at all. Read the labels back from the config, not the raw manifest.
+        labels=$(docker buildx imagetools inspect "$last_ref" --format '{{json .Image.Config.Labels}}')
+
+        last_base_digest=$(jq -r '."io.appvia.image.base-digest" // ""' <<< "$labels")
+        last_content_hash=$(jq -r '."io.appvia.image.content-hash" // ""' <<< "$labels")
+        echo "Last published base digest: ${last_base_digest:-<none>}"
+        echo "Last published content hash: ${last_content_hash:-<none>}"
+        echo "last-base-digest=$last_base_digest" >> "$GITHUB_OUTPUT"
+        echo "last-content-hash=$last_content_hash" >> "$GITHUB_OUTPUT"

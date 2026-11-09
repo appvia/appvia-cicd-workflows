@@ -1,0 +1,122 @@
+---
+name: "Container Image: Install Build Tooling"
+description: >-
+  Install the CLI tools the container image build pipeline depends on (yq, hadolint, trivy,
+  container-structure-test, crane, notation, notation-azure-kv, gitleaks), each independently
+  optional - pass only the version(s) you need. Thin wrapper over install-checksummed-tools for
+  the plain binary/archive downloads; notation-azure-kv is installed separately via `notation
+  plugin install`, which is notation's own verified-plugin mechanism, not a plain archive extract.
+
+inputs:
+  yq-version:
+    description: "mikefarah/yq version to install. Empty = skip."
+    required: false
+    default: ""
+  yq-sha256:
+    description: >-
+      SHA-256 checksum for yq_linux_amd64 at yq-version. Required if yq-version is set. yq does
+      not publish a standard per-asset checksums file (its "checksums" release asset uses a
+      custom multi-algorithm format), so the hash is pinned here directly - pair this with a
+      renovate regex manager that updates yq-version and yq-sha256 together.
+    required: false
+    default: ""
+  hadolint-version:
+    description: "hadolint/hadolint version to install. Empty = skip."
+    required: false
+    default: ""
+  trivy-version:
+    description: "aquasecurity/trivy version to install. Empty = skip."
+    required: false
+    default: ""
+  container-structure-test-version:
+    description: "GoogleContainerTools/container-structure-test version to install. Empty = skip."
+    required: false
+    default: ""
+  crane-version:
+    description: "google/go-containerregistry (crane) version to install. Empty = skip."
+    required: false
+    default: ""
+  notation-version:
+    description: "notaryproject/notation version to install. Empty = skip."
+    required: false
+    default: ""
+  notation-azure-kv-version:
+    description: "Azure/notation-azure-kv plugin version to install. Empty = skip."
+    required: false
+    default: ""
+  notation-azure-kv-sha256:
+    description: >-
+      SHA-256 checksum for the notation-azure-kv linux_amd64 tarball at notation-azure-kv-version.
+      Required if notation-azure-kv-version is set. Passed straight through to notation's own
+      `plugin install --sha256sum`, which verifies the download itself before installing it.
+    required: false
+    default: ""
+  gitleaks-version:
+    description: "gitleaks/gitleaks version to install. Empty = skip."
+    required: false
+    default: ""
+  enable-caching:
+    description: "Restore and save the tool cache."
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Build checksummed tools list
+      id: build_list
+      shell: bash
+      env:
+        YQ_VERSION: ${{ inputs.yq-version }}
+        YQ_SHA256: ${{ inputs.yq-sha256 }}
+        HADOLINT_VERSION: ${{ inputs.hadolint-version }}
+        TRIVY_VERSION: ${{ inputs.trivy-version }}
+        CONTAINER_STRUCTURE_TEST_VERSION: ${{ inputs.container-structure-test-version }}
+        CRANE_VERSION: ${{ inputs.crane-version }}
+        NOTATION_VERSION: ${{ inputs.notation-version }}
+        GITLEAKS_VERSION: ${{ inputs.gitleaks-version }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/build-tools-list.sh"
+
+    - name: Install checksummed binary tools
+      if: steps.build_list.outputs.tools != '[]'
+      uses: $/.github/actions/install-checksummed-tools
+      with:
+        tools: ${{ steps.build_list.outputs.tools }}
+        enable-caching: ${{ inputs.enable-caching }}
+
+    # notation-azure-kv is installed via `notation plugin install`, not a plain archive extract -
+    # that's how notation locates it under ~/.config/notation/plugins/azure-kv/ for
+    # --plugin azure-kv, and notation verifies --sha256sum itself before installing, so this
+    # doesn't go through install-checksummed-tools. Requires notation (above) to already be on
+    # PATH.
+    - name: Restore notation-azure-kv plugin cache
+      id: notation_azure_kv_cache
+      if: inputs.notation-azure-kv-version != '' && inputs.enable-caching == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ~/.config/notation/plugins
+        key: notation-azure-kv-${{ runner.os }}-${{ inputs.notation-azure-kv-version }}-${{ inputs.notation-azure-kv-sha256 }}
+
+    - name: Install notation-azure-kv plugin
+      if: inputs.notation-azure-kv-version != '' && steps.notation_azure_kv_cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        NOTATION_AZURE_KV_VERSION: ${{ inputs.notation-azure-kv-version }}
+        NOTATION_AZURE_KV_SHA256: ${{ inputs.notation-azure-kv-sha256 }}
+      run: |
+        set -euo pipefail
+        if [[ -z "${NOTATION_AZURE_KV_SHA256}" ]]; then
+          echo "::error::notation-azure-kv-version is set but notation-azure-kv-sha256 is empty - refusing to install an unverified plugin." >&2
+          exit 1
+        fi
+        notation plugin install \
+          --url "https://github.com/Azure/notation-azure-kv/releases/download/v${NOTATION_AZURE_KV_VERSION}/notation-azure-kv_${NOTATION_AZURE_KV_VERSION}_linux_amd64.tar.gz" \
+          --sha256sum "${NOTATION_AZURE_KV_SHA256}"
+
+    - name: Save notation-azure-kv plugin cache
+      if: inputs.notation-azure-kv-version != '' && inputs.enable-caching == 'true' && steps.notation_azure_kv_cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ~/.config/notation/plugins
+        key: ${{ steps.notation_azure_kv_cache.outputs.cache-primary-key }}

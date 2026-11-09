@@ -1,0 +1,58 @@
+---
+name: "Packer Build"
+description: >
+  Runs Packer against the relevant operating system configuration, using a
+  pkrvars file (see the generate-packer-vars action) and computed image
+  version (see the compute-image-version action) prepared by the caller.
+
+inputs:
+  ansible-secret-env-json:
+    description: Public required/optional destination names selected from ANSIBLE_SECRET_* secrets
+    default: "{}"
+  secrets-json:
+    description: Trusted secrets context from toJSON(secrets); filtered before launching Packer
+    default: "{}"
+  template-dir:
+    description: Which packer/<os_family> directory to build (see generate-packer-vars)
+    required: true
+  pkrvars-file:
+    description: Path to the rendered .pkrvars.json file (see generate-packer-vars)
+    required: true
+  image-build-version:
+    description: This build's computed version (see compute-image-version)
+    required: true
+  delete-packer-vm-on-failure:
+    description: >
+      true (default): a failed build tears down its ephemeral VM and
+      resource group as normal. false: leave them running on failure so the
+      VM can be inspected before deleting them by hand — for troubleshooting only.
+    default: "true"
+
+outputs:
+  image-version:
+    description: The version just published to the Shared Image Gallery
+    value: ${{ steps.build.outputs.image-version }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: build
+      name: Run Packer Build
+      shell: bash
+      env:
+        TEMPLATE_DIR: ${{ inputs.template-dir }}
+        PKRVARS_FILE: ${{ inputs.pkrvars-file }}
+        IMAGE_BUILD_VERSION: ${{ inputs.image-build-version }}
+        DELETE_PACKER_VM_ON_FAILURE: ${{ inputs.delete-packer-vm-on-failure }}
+        IMAGE_BUILD_SECRETS_JSON: ${{ inputs.secrets-json }}
+        IMAGE_BUILD_SECRET_ENV_JSON: ${{ inputs.ansible-secret-env-json }}
+      run: |
+        set -euo pipefail
+        cd "$TEMPLATE_DIR"
+        on_error=cleanup
+        if [[ "$DELETE_PACKER_VM_ON_FAILURE" == "false" ]]; then
+          on_error=abort
+        fi
+        bash "$GITHUB_ACTION_PATH/scripts/build.sh" "$PKRVARS_FILE" "$on_error"
+
+        echo "image-version=$IMAGE_BUILD_VERSION" >>"$GITHUB_OUTPUT"

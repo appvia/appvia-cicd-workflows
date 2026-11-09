@@ -1,0 +1,67 @@
+---
+name: "Setup Ansible"
+description: >
+  Installs Ansible and the collections the calling (VM image) repo's roles depend on. Both
+  requirements file paths are caller-configurable (requirements-file, python-requirements-file)
+  since hashFiles() and ansible-galaxy/pip both resolve relative to the calling repo's checkout,
+  not this action's own repo. This lets each caller pin and Renovate-bump ansible-core/pywinrm
+  itself, rather than those versions being baked into this action.
+
+inputs:
+  requirements-file:
+    description: >-
+      Path, relative to the caller's checkout, to the ansible-galaxy requirements file listing
+      collections/roles to install.
+    required: false
+    default: "ansible/requirements.yml"
+  python-requirements-file:
+    description: >-
+      Path, relative to the caller's checkout, to the pip requirements file pinning
+      ansible-core/pywinrm (and any other Python packages this action's venv needs).
+    required: false
+    default: "ansible/requirements.txt"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set Ansible Tooling Cache Path
+      shell: bash
+      run: echo "ANSIBLE_TOOLING_CACHE=$HOME/.cache/ansible-tooling" >>"$GITHUB_ENV"
+
+    - id: cache
+      name: Restore Ansible Tooling Cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: |
+          ${{ env.ANSIBLE_TOOLING_CACHE }}/venv
+          ~/.ansible/collections
+        # Both requirements files are the caller's own, so hashFiles() (which resolves relative to
+        # the calling repo's checkout, not this action's own repo) can hash them both directly -
+        # a change to either is a cache-busting change on its own.
+        key: ansible-tooling-${{ runner.os }}-${{ hashFiles(inputs.requirements-file, inputs.python-requirements-file) }}
+
+    - name: Install Ansible Tooling
+      shell: bash
+      if: steps.cache.outputs.cache-hit != 'true'
+      env:
+        REQUIREMENTS_FILE: ${{ inputs.requirements-file }}
+        PYTHON_REQUIREMENTS_FILE: ${{ inputs.python-requirements-file }}
+      run: |
+        set -euo pipefail
+        python3 -m venv "$ANSIBLE_TOOLING_CACHE/venv"
+        "$ANSIBLE_TOOLING_CACHE/venv/bin/pip" install --upgrade pip
+        "$ANSIBLE_TOOLING_CACHE/venv/bin/pip" install -r "$PYTHON_REQUIREMENTS_FILE"
+        "$ANSIBLE_TOOLING_CACHE/venv/bin/ansible-galaxy" install -r "$REQUIREMENTS_FILE"
+
+    - name: Add Ansible Tooling to PATH
+      shell: bash
+      run: echo "$ANSIBLE_TOOLING_CACHE/venv/bin" >>"$GITHUB_PATH"
+
+    - name: Save Ansible Tooling Cache
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: |
+          ${{ env.ANSIBLE_TOOLING_CACHE }}/venv
+          ~/.ansible/collections
+        key: ${{ steps.cache.outputs.cache-primary-key }}

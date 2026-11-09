@@ -1,0 +1,55 @@
+---
+name: "Render Build Args"
+description: "Turn an image's versions.yml into --build-arg flags, plus a content hash for change detection"
+
+inputs:
+  image-dir:
+    required: true
+  manifest:
+    description: Path to this image's build_manifests/<id>.yml
+    required: true
+
+outputs:
+  build-args:
+    description: Newline-delimited "KEY=VALUE" pairs (one per versions.yml entry), consumed via a bash array — never word-split.
+    value: ${{ steps.render.outputs.build-args }}
+  content-hash:
+    description: sha256 of the full image-dir build context (Dockerfile, versions.yml, and every other file in the Docker build context) plus build_manifests/<id>.yml, for the definition-changed rebuild trigger
+    value: ${{ steps.render.outputs.content-hash }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: render
+      name: Render Args
+      shell: bash
+      env:
+        IMAGE_DIR: ${{ inputs.image-dir }}
+        MANIFEST: ${{ inputs.manifest }}
+      run: |
+        set -euo pipefail
+        dir="$IMAGE_DIR"
+        args=""
+
+        if [ -f "$dir/versions.yml" ]; then
+          args=$(yq -r 'to_entries | .[] | .key + "=" + (.value | tostring)' "$dir/versions.yml")
+        fi
+
+        # Multiline GITHUB_OUTPUT syntax — the consumer (docker-build) splits on newlines into
+        # a bash array, so no KEY or VALUE here is ever subject to word-splitting downstream.
+        {
+          echo "build-args<<BUILD_ARGS_EOF"
+          echo "$args"
+          echo "BUILD_ARGS_EOF"
+        } >> "$GITHUB_OUTPUT"
+
+        # Hash the entire build context, not just Dockerfile/versions.yml — any file under
+        # image-dir (COPYed scripts, configs, entrypoints) can change the built image, so a
+        # change to one of those must also trigger a rebuild via the content-hash path, not
+        # just an upstream-parent-changed one.
+        files=("$MANIFEST")
+        while IFS= read -r f; do
+          files+=("$f")
+        done < <(find "$dir" -type f | sort)
+        hash=$(cat "${files[@]}" | sha256sum | cut -d' ' -f1)
+        echo "content-hash=$hash" >> "$GITHUB_OUTPUT"

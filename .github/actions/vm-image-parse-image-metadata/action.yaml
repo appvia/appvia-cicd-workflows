@@ -1,0 +1,197 @@
+---
+name: "Parse Image Metadata"
+description: Extracts the fields the rest of the build job needs out of one manifest image's JSON.
+
+inputs:
+  image-json:
+    description: JSON for one build from build_manifests/<id>.yml
+    required: true
+
+outputs:
+  image-id:
+    value: ${{ steps.parse.outputs.image-id }}
+  os-family:
+    value: ${{ steps.parse.outputs.os-family }}
+  cinc-tests-json:
+    description: Ordered Cinc Auditor test definitions from the image manifest
+    value: ${{ steps.parse.outputs.cinc-tests-json }}
+  target-gallery-image-definition:
+    description: Full expanded gallery image definition name, img-platform-<shortname>-<environment>-uks
+    value: ${{ steps.parse.outputs.target-gallery-image-definition }}
+  target-gallery-image-shortname:
+    description: Raw, unexpanded target_gallery.image_shortname — used by trigger-dependents for env-agnostic cross-manifest matching
+    value: ${{ steps.parse.outputs.target-gallery-image-shortname }}
+  target-gallery-publisher:
+    description: Raw target_gallery.publisher, empty if unset — defaulting happens in ensure-image-definition
+    value: ${{ steps.parse.outputs.target-gallery-publisher }}
+  target-gallery-offer:
+    value: ${{ steps.parse.outputs.target-gallery-offer }}
+  target-gallery-sku:
+    value: ${{ steps.parse.outputs.target-gallery-sku }}
+  target-gallery-hyper-v-generation:
+    description: Raw target_gallery.hyper_v_generation, empty if unset — defaulting happens in ensure-image-definition
+    value: ${{ steps.parse.outputs.target-gallery-hyper-v-generation }}
+  replication-locations-json:
+    description: The manifest's target_gallery.replication_locations as a compact JSON array, or JSON null if unset (Packer's own variable default applies)
+    value: ${{ steps.parse.outputs.replication-locations-json }}
+  region:
+    description: The manifest's region field, raw — empty if unset. Consumers that need a concrete value supply their own fallback (see reusable-image-build.yml).
+    value: ${{ steps.parse.outputs.region }}
+  parent-type:
+    description: marketplace | gallery
+    value: ${{ steps.parse.outputs.parent-type }}
+  parent-publisher:
+    description: Marketplace parent's publisher (parent-type=marketplace only)
+    value: ${{ steps.parse.outputs.parent-publisher }}
+  parent-offer:
+    value: ${{ steps.parse.outputs.parent-offer }}
+  parent-sku:
+    value: ${{ steps.parse.outputs.parent-sku }}
+  parent-marketplace-version:
+    description: Marketplace parent's declared SKU version string (parent-type=marketplace only) — distinct from check-image-freshness's parent-version, which is the parent's actual currently-published version
+    value: ${{ steps.parse.outputs.parent-marketplace-version }}
+  parent-gallery-image-definition:
+    description: Source image's full expanded gallery image definition name this build is built FROM (parent-type=gallery only), img-platform-<parent-shortname>-<environment>-uks — expanded using this build's own environment, since a gallery parent is always in the same environment lane
+    value: ${{ steps.parse.outputs.parent-gallery-image-definition }}
+  parent-gallery-version:
+    description: Pinned parent gallery image version (parent.gallery.version), empty if unset - empty means track the parent's latest published version
+    value: ${{ steps.parse.outputs.parent-gallery-version }}
+  environment:
+    description: The GitHub Environment (dev|prd) this matrix entry was exploded for — from compute-build-matrix, not a manifest field
+    value: ${{ steps.parse.outputs.environment }}
+  vm-size:
+    value: ${{ steps.parse.outputs.vm-size }}
+  winrm-bootstrap:
+    value: ${{ steps.parse.outputs.winrm-bootstrap }}
+  plan-required:
+    description: "true when this image's ancestry requires an Azure Plan on VM deploy"
+    value: ${{ steps.parse.outputs.plan-required }}
+  plan-name:
+    value: ${{ steps.parse.outputs.plan-name }}
+  plan-product:
+    value: ${{ steps.parse.outputs.plan-product }}
+  plan-publisher:
+    value: ${{ steps.parse.outputs.plan-publisher }}
+  tags-json:
+    description: The manifest's tags block as a compact JSON object with default repo_url, deployed_by, and environment fields
+    value: ${{ steps.parse.outputs.tags-json }}
+  ansible-roles-json:
+    description: The manifest's ansible.roles as a compact JSON array
+    value: ${{ steps.parse.outputs.ansible-roles-json }}
+  ansible-vars-file:
+    description: The manifest's ansible.vars_file
+    value: ${{ steps.parse.outputs.ansible-vars-file }}
+  ansible-secret-env-json:
+    description: Public required/optional secret destination names; never secret values
+    value: ${{ steps.parse.outputs.ansible-secret-env-json }}
+  deny-internet-on-test-vm:
+    description: Whether the test VM's NSG denies outbound Internet traffic
+    value: ${{ steps.parse.outputs.deny-internet-on-test-vm }}
+  version-major:
+    value: ${{ steps.parse.outputs.version-major }}
+  version-minor:
+    value: ${{ steps.parse.outputs.version-minor }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: parse
+      name: Parse Image Metadata
+      shell: bash
+      env:
+        IMAGE_JSON: ${{ inputs.image-json }}
+      run: |
+        set -euo pipefail
+        cinc_tests_json="$(echo "$IMAGE_JSON" | jq -c '.cinc_tests')"
+        if ! jq -e 'type == "array" and length > 0' <<<"$cinc_tests_json" >/dev/null; then
+          echo "::error::cinc_tests must be a non-empty array"
+          exit 1
+        fi
+
+        while IFS= read -r test_json; do
+          local_profile_path="$(jq -r '.profile.local_profile_path // empty' <<<"$test_json")"
+          remote_profile_key="$(jq -r '.profile.remote_profile_key // empty' <<<"$test_json")"
+          inputs_file="$(jq -r '.inputs_file // empty' <<<"$test_json")"
+          waiver_file="$(jq -r '.waiver_file // empty' <<<"$test_json")"
+
+          if [[ -n "$local_profile_path" && -n "$remote_profile_key" ]] || [[ -z "$local_profile_path" && -z "$remote_profile_key" ]]; then
+            echo "::error::Each cinc_tests entry must specify exactly one profile path or remote profile key"
+            exit 1
+          fi
+          if [[ -n "$local_profile_path" ]]; then
+            if ! [[ "$local_profile_path" =~ ^cinc-auditor/profiles/[^/]+$ ]] || [[ ! -d "$local_profile_path" ]]; then
+              echo "::error::Cinc Auditor local profile path is invalid or missing: $local_profile_path"
+              exit 1
+            fi
+            profile_symlinks="$(find "$local_profile_path" -type l -print -quit)"
+            if [[ -L cinc-auditor || -L cinc-auditor/profiles || -n "$profile_symlinks" ]]; then
+              echo "::error::Cinc Auditor local profiles must not contain or traverse symlinks: $local_profile_path"
+              exit 1
+            fi
+          else
+            if [[ ! "$remote_profile_key" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ ! -f "cinc-auditor/remote-profile-sources.yml" ]]; then
+              echo "::error::Cinc Auditor remote profile key or registry is invalid"
+              exit 1
+            fi
+            source="$(PROFILE_KEY="$remote_profile_key" yq -r '.profiles[strenv(PROFILE_KEY)].source // ""' cinc-auditor/remote-profile-sources.yml)"
+            ref="$(PROFILE_KEY="$remote_profile_key" yq -r '.profiles[strenv(PROFILE_KEY)].ref // ""' cinc-auditor/remote-profile-sources.yml)"
+            if [[ -z "$source" || ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Cinc Auditor remote profile key is missing or not pinned to a commit SHA: $remote_profile_key"
+              exit 1
+            fi
+          fi
+
+          if [[ -n "$inputs_file" ]] && { ! [[ "$inputs_file" =~ ^cinc-auditor/inputs/[^/]+\.ya?ml$ ]] || [[ ! -f "$inputs_file" ]]; }; then
+            echo "::error::Cinc Auditor inputs file is invalid or missing: $inputs_file"
+            exit 1
+          fi
+          if [[ -n "$waiver_file" ]] && { ! [[ "$waiver_file" =~ ^cinc-auditor/waivers/[^/]+\.ya?ml$ ]] || [[ ! -f "$waiver_file" ]]; }; then
+            echo "::error::Cinc Auditor waiver file is invalid or missing: $waiver_file"
+            exit 1
+          fi
+        done < <(jq -c '.[]' <<<"$cinc_tests_json")
+
+        echo "image-id=$(echo "$IMAGE_JSON" | jq -r '.id')" >>"$GITHUB_OUTPUT"
+        echo "os-family=$(echo "$IMAGE_JSON" | jq -r '.os_family')" >>"$GITHUB_OUTPUT"
+        echo "cinc-tests-json=${cinc_tests_json}" >>"$GITHUB_OUTPUT"
+
+        # Full gallery image definition names are env-specific (img-platform-<shortname>-<env>-uks)
+        # but the manifest's shortname fields are not — expand here, the only place that reads the
+        # raw manifest, using this matrix entry's own environment.
+        environment="$(echo "$IMAGE_JSON" | jq -r '.environment // empty')"
+        target_shortname="$(echo "$IMAGE_JSON" | jq -r '.target_gallery.image_shortname')"
+        parent_shortname="$(echo "$IMAGE_JSON" | jq -r '.parent.gallery.image_shortname // empty')"
+
+        echo "target-gallery-image-definition=img-platform-${target_shortname}-${environment}-uks" >>"$GITHUB_OUTPUT"
+        echo "target-gallery-image-shortname=${target_shortname}" >>"$GITHUB_OUTPUT"
+        echo "target-gallery-publisher=$(echo "$IMAGE_JSON" | jq -r '.target_gallery.publisher // empty')" >>"$GITHUB_OUTPUT"
+        echo "target-gallery-offer=$(echo "$IMAGE_JSON" | jq -r '.target_gallery.offer // empty')" >>"$GITHUB_OUTPUT"
+        echo "target-gallery-sku=$(echo "$IMAGE_JSON" | jq -r '.target_gallery.sku // empty')" >>"$GITHUB_OUTPUT"
+        echo "target-gallery-hyper-v-generation=$(echo "$IMAGE_JSON" | jq -r '.target_gallery.hyper_v_generation // empty')" >>"$GITHUB_OUTPUT"
+        echo "replication-locations-json=$(echo "$IMAGE_JSON" | jq -c '.target_gallery.replication_locations // null')" >>"$GITHUB_OUTPUT"
+        echo "region=$(echo "$IMAGE_JSON" | jq -r '.region // empty')" >>"$GITHUB_OUTPUT"
+        echo "parent-type=$(echo "$IMAGE_JSON" | jq -r '.parent.type')" >>"$GITHUB_OUTPUT"
+        echo "parent-publisher=$(echo "$IMAGE_JSON" | jq -r '.parent.publisher // empty')" >>"$GITHUB_OUTPUT"
+        echo "parent-offer=$(echo "$IMAGE_JSON" | jq -r '.parent.offer // empty')" >>"$GITHUB_OUTPUT"
+        echo "parent-sku=$(echo "$IMAGE_JSON" | jq -r '.parent.sku // empty')" >>"$GITHUB_OUTPUT"
+        echo "parent-marketplace-version=$(echo "$IMAGE_JSON" | jq -r '.parent.version // empty')" >>"$GITHUB_OUTPUT"
+        if [[ -n "$parent_shortname" ]]; then
+          echo "parent-gallery-image-definition=img-platform-${parent_shortname}-${environment}-uks" >>"$GITHUB_OUTPUT"
+        else
+          echo "parent-gallery-image-definition=" >>"$GITHUB_OUTPUT"
+        fi
+        echo "parent-gallery-version=$(echo "$IMAGE_JSON" | jq -r '.parent.gallery.version // empty')" >>"$GITHUB_OUTPUT"
+        echo "environment=${environment}" >>"$GITHUB_OUTPUT"
+        echo "vm-size=$(echo "$IMAGE_JSON" | jq -r '.vm_size // empty')" >>"$GITHUB_OUTPUT"
+        echo "winrm-bootstrap=$(echo "$IMAGE_JSON" | jq -r '.winrm_bootstrap // empty')" >>"$GITHUB_OUTPUT"
+        echo "plan-required=$(echo "$IMAGE_JSON" | jq -r 'if .plan then "true" else "false" end')" >>"$GITHUB_OUTPUT"
+        echo "plan-name=$(echo "$IMAGE_JSON" | jq -r '.plan.name // empty')" >>"$GITHUB_OUTPUT"
+        echo "plan-product=$(echo "$IMAGE_JSON" | jq -r '.plan.product // empty')" >>"$GITHUB_OUTPUT"
+        echo "plan-publisher=$(echo "$IMAGE_JSON" | jq -r '.plan.publisher // empty')" >>"$GITHUB_OUTPUT"
+        echo "tags-json=$(echo "$IMAGE_JSON" | jq -c --arg repo_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" '{repo_url: $repo_url, deployed_by: "golden-image-automation", environment: .environment} + (.tags // {})')" >>"$GITHUB_OUTPUT"
+        echo "ansible-roles-json=$(echo "$IMAGE_JSON" | jq -c '.ansible.roles')" >>"$GITHUB_OUTPUT"
+        echo "ansible-vars-file=$(echo "$IMAGE_JSON" | jq -r '.ansible.vars_file // empty')" >>"$GITHUB_OUTPUT"
+        echo "ansible-secret-env-json=$(echo "$IMAGE_JSON" | jq -c 'if (.ansible | has("secret_env")) then .ansible.secret_env else {} end')" >>"$GITHUB_OUTPUT"
+        echo "deny-internet-on-test-vm=$(echo "$IMAGE_JSON" | jq -r '.deny_internet_on_test_vm // false')" >>"$GITHUB_OUTPUT"
+        echo "version-major=$(echo "$IMAGE_JSON" | jq -r '.version.major')" >>"$GITHUB_OUTPUT"
+        echo "version-minor=$(echo "$IMAGE_JSON" | jq -r '.version.minor')" >>"$GITHUB_OUTPUT"

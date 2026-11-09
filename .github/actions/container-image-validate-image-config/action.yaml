@@ -1,0 +1,22 @@
+---
+name: "Validate Image Config"
+description: >
+  Schema-validate every build manifest, lint every Dockerfile, and confirm
+  docker/, build_manifests/ and tests/ stay in sync. Requires hadolint on
+  PATH — see install-build-tooling.
+
+inputs:
+  check-jsonschema-version:
+    description: "check-jsonschema version to run (via pipx, ephemeral - not cached)."
+    required: false
+    default: "0.37.2"
+
+runs:
+  using: "composite"
+  steps:
+    - id: validate
+      name: Validate Manifests And Dockerfiles
+      shell: bash
+      env:
+        CHECK_JSONSCHEMA_VERSION: ${{ inputs.check-jsonschema-version }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/validate-image-config.sh"
