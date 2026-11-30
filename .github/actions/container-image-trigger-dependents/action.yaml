@@ -1,0 +1,41 @@
+---
+name: "Trigger Dependents"
+description: Find every image whose manifest parent.image points at the repo just published, and re-trigger its build immediately
+
+inputs:
+  target-repo:
+    description: The repo path that was just published (e.g. platform/base/alpine)
+    required: true
+  environment:
+    description: The GitHub Environment (dev|prd) this build just published under — only dependents declaring the same environment are triggered
+    required: true
+  github-token:
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - id: trigger
+      name: Trigger Dependent Builds
+      shell: bash
+      env:
+        TARGET_REPO: ${{ inputs.target-repo }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+
+        for manifest in build_manifests/*.yml; do
+          child_id="$(basename "$manifest" .yml)"
+          parent_type=$(yq -r '.parent.type' "$manifest")
+          parent_image=$(yq -r '.parent.image' "$manifest")
+          child_envs=$(yq -r '.environments[]' "$manifest")
+
+          if [ "$parent_type" = "internal" ] && [ "$parent_image" = "$TARGET_REPO" ] \
+             && grep -qx "$ENVIRONMENT" <<< "$child_envs"; then
+            echo "Triggering dependent image: $child_id ($ENVIRONMENT)"
+            # One build workflow per environment (build-dev.yml / build-prd.yml) — no
+            # `environment` dispatch input any more, each file is already scoped to one.
+            gh workflow run "build-${ENVIRONMENT}.yml" -f "image_id=${child_id}"
+          fi
+        done

@@ -1,0 +1,308 @@
+---
+name: Container Image Build
+
+on:
+  workflow_call:
+    inputs:
+      image-id:
+        type: string
+        required: true
+      image-dir:
+        type: string
+        required: true
+      force-rebuild:
+        type: boolean
+        required: false
+        default: false
+      environment:
+        description: >
+          Raw dev/prd value from the manifest's environments: list. The job
+          resolves it to <environment>-golden-image-deployment itself (the caller cannot set
+          `environment:` on a `uses:` call), so secrets.AZURE_CLIENT_ID/
+          TENANT_ID/SUBSCRIPTION_ID resolve against that environment. It is
+          also used for trigger-dependents' matching and re-dispatch.
+          Registry/signing values are NOT read from this environment's
+          vars.* — they come in as the explicit inputs below, resolved by
+          the caller.
+        type: string
+        required: true
+      target-acr-name:
+        type: string
+        required: true
+      source-acr-name:
+        type: string
+        required: true
+      notation-akv-name:
+        type: string
+        required: true
+      notation-cert-name:
+        type: string
+        required: true
+      notation-cert-subject:
+        type: string
+        required: true
+      runs-on:
+        description: "Runner label."
+        required: false
+        default: "ubuntu-2404-2core"
+        type: string
+      job-timeout-minutes:
+        description: >-
+          Job timeout in minutes, applied to every job. Raise it for slow Azure resources: an Azure
+          Firewall and similar can take around forty-five minutes on its own.
+        required: false
+        default: 90
+        type: number
+
+      # --- Toolchain -----------------------------------------------------------
+      # Every tool version is a workflow_call input, not a baked-in env value, so a different
+      # consumer of this reusable workflow can override any of them without forking it.
+      yq-version:
+        description: "mikefarah/yq version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=mikefarah/yq extractVersion=^v(?<version>.*)$
+        default: "4.53.6"
+      yq-sha256:
+        description: >-
+          SHA-256 checksum of yq_linux_amd64 for yq-version. yq doesn't publish a standard
+          per-asset checksums file, so this is pinned directly — keep it paired with yq-version.
+        required: false
+        type: string
+        default: "c5f056448f973ae7d39b5401949648a78f2dc1947d6a8eb65be60d5c504b9385"
+      trivy-version:
+        description: "aquasecurity/trivy version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=aquasecurity/trivy extractVersion=^v(?<version>.*)$
+        default: "0.74.0"
+      container-structure-test-version:
+        description: "GoogleContainerTools/container-structure-test version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=GoogleContainerTools/container-structure-test extractVersion=^v(?<version>.*)$
+        default: "1.19.3"
+      crane-version:
+        description: "google/go-containerregistry (crane) version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=google/go-containerregistry extractVersion=^v(?<version>.*)$
+        default: "0.22.1"
+      notation-version:
+        description: "notaryproject/notation version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=notaryproject/notation extractVersion=^v(?<version>.*)$
+        default: "1.3.2"
+      notation-azure-kv-version:
+        description: "Azure/notation-azure-kv plugin version to install."
+        required: false
+        type: string
+        default: "1.2.1"
+      notation-azure-kv-sha256:
+        description: >-
+          SHA-256 checksum of the notation-azure-kv linux_amd64 tarball for
+          notation-azure-kv-version — keep it paired with that version (see
+          https://github.com/Azure/notation-azure-kv/releases).
+        required: false
+        type: string
+        default: "67c5ccaaf28dd44d2b6572684d84e344a02c2258af1d65ead3910b3156d3eaf5"
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+      AZURE_TENANT_ID:
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        required: true
+
+# Belt-and-braces defense-in-depth: every current caller already sets its own concurrency group
+# around its matrix job, but this reusable workflow depending on every caller remembering to do
+# so is fragile — a future consumer (or a direct workflow_dispatch test run bypassing the
+# wrapping matrix) could reintroduce the read-then-increment version-allocation race. Never
+# cancels an in-flight build; a new run for the same image+environment queues behind it instead.
+concurrency:
+  group: container-image-build-${{ inputs.image-id }}-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and Validate
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.job-timeout-minutes }}
+    environment: ${{ inputs.environment }}-golden-image-deployment
+    permissions:
+      id-token: write
+      contents: read
+      actions: write
+    steps:
+      - id: checkout
+        name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - id: setup-docker
+        name: Setup Docker
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - id: install-tooling
+        name: Install Build Tooling
+        uses: $/.github/actions/container-image-install-build-tooling
+        with:
+          yq-version: ${{ inputs.yq-version }}
+          yq-sha256: ${{ inputs.yq-sha256 }}
+          trivy-version: ${{ inputs.trivy-version }}
+          container-structure-test-version: ${{ inputs.container-structure-test-version }}
+          crane-version: ${{ inputs.crane-version }}
+          notation-version: ${{ inputs.notation-version }}
+          notation-azure-kv-version: ${{ inputs.notation-azure-kv-version }}
+          notation-azure-kv-sha256: ${{ inputs.notation-azure-kv-sha256 }}
+
+      - id: meta
+        name: Parse Image Metadata
+        uses: $/.github/actions/container-image-parse-image-metadata
+        with:
+          image-id: ${{ inputs.image-id }}
+          image-dir: ${{ inputs.image-dir }}
+
+      - id: azure-login
+        name: Azure Login
+        uses: $/.github/actions/azure-login
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - id: acr-login-target
+        name: Azure Container Registry Login (Target)
+        uses: $/.github/actions/container-image-acr-login
+        with:
+          acr-name: ${{ inputs.target-acr-name }}
+
+      # An upstream (public) parent needs no login at all, and a same-registry
+      # source/target needs no second login — only distinct source vs target
+      # registries with an internal parent need this.
+      - id: acr-login-source
+        name: Azure Container Registry Login (Source)
+        if: steps.meta.outputs.parent-kind == 'internal' && inputs.source-acr-name != inputs.target-acr-name
+        uses: $/.github/actions/container-image-acr-login
+        with:
+          acr-name: ${{ inputs.source-acr-name }}
+
+      - id: freshness
+        name: Check Image Freshness
+        uses: $/.github/actions/container-image-check-image-freshness
+        with:
+          parent-kind: ${{ steps.meta.outputs.parent-kind }}
+          parent-repo: ${{ steps.meta.outputs.parent-repo }}
+          target-repo: ${{ steps.meta.outputs.target-repo }}
+          source-acr-name: ${{ inputs.source-acr-name }}
+          target-acr-name: ${{ inputs.target-acr-name }}
+
+      - id: args
+        name: Render Build Args
+        uses: $/.github/actions/container-image-render-build-args
+        with:
+          image-dir: ${{ inputs.image-dir }}
+          manifest: ${{ steps.meta.outputs.manifest }}
+
+      - id: decide
+        name: Decide Whether To Build
+        uses: $/.github/actions/container-image-decide-should-build
+        with:
+          status: ${{ steps.freshness.outputs.status }}
+          repo-exists: ${{ steps.freshness.outputs.repo-exists }}
+          parent-digest: ${{ steps.freshness.outputs.parent-digest }}
+          last-base-digest: ${{ steps.freshness.outputs.last-base-digest }}
+          current-content-hash: ${{ steps.args.outputs.content-hash }}
+          last-content-hash: ${{ steps.freshness.outputs.last-content-hash }}
+          force-rebuild: ${{ inputs.force-rebuild }}
+
+      - id: version
+        name: Compute Image Version
+        if: steps.decide.outputs.should-build == 'true'
+        uses: $/.github/actions/container-image-compute-image-version
+        with:
+          target-repo: ${{ steps.meta.outputs.target-repo }}
+          version-major: ${{ steps.meta.outputs.version-major }}
+          version-minor: ${{ steps.meta.outputs.version-minor }}
+          target-acr-name: ${{ inputs.target-acr-name }}
+
+      - id: build
+        name: Docker Build
+        if: steps.decide.outputs.should-build == 'true'
+        uses: $/.github/actions/container-image-docker-build
+        with:
+          image-dir: ${{ inputs.image-dir }}
+          dockerfile: ${{ steps.meta.outputs.dockerfile }}
+          target-repo: ${{ steps.meta.outputs.target-repo }}
+          target-acr-name: ${{ inputs.target-acr-name }}
+          version: ${{ steps.version.outputs.version }}
+          build-args: ${{ steps.args.outputs.build-args }}
+          parent-ref: ${{ steps.freshness.outputs.parent-ref }}
+          parent-digest: ${{ steps.freshness.outputs.parent-digest }}
+          content-hash: ${{ steps.args.outputs.content-hash }}
+
+      - id: trivy-scan
+        name: Trivy Scan and SBOM Generation
+        if: steps.decide.outputs.should-build == 'true'
+        uses: $/.github/actions/container-image-trivy-scan
+        with:
+          image-ref: ${{ steps.build.outputs.image-ref }}
+          waiver-file: ${{ steps.meta.outputs.trivy-waiver-file }}
+          image-id: ${{ steps.meta.outputs.type }}-${{ steps.meta.outputs.name }}-${{ inputs.environment }}
+
+      - id: structure-test
+        name: Acceptance Tests
+        if: steps.decide.outputs.should-build == 'true'
+        uses: $/.github/actions/container-image-structure-test
+        with:
+          image-ref: ${{ steps.build.outputs.image-ref }}
+          configs: ${{ steps.meta.outputs.structure-test-configs }}
+
+      - id: push
+        name: Push Image to Azure Container Registry
+        if: steps.decide.outputs.should-build == 'true'
+        uses: $/.github/actions/container-image-acr-push-image
+        with:
+          image-ref: ${{ steps.build.outputs.image-ref }}
+
+      - id: sign
+        name: Sign Image Using Key Vault Certificate
+        if: steps.decide.outputs.should-build == 'true'
+        uses: $/.github/actions/container-image-sign-image
+        with:
+          # Sign the digest, not the mutable :<version> tag, so the signature is bound to
+          # the exact manifest that was scanned/tested/pushed above (see push step output).
+          image-ref: ${{ steps.push.outputs.digest-ref }}
+          akv-name: ${{ inputs.notation-akv-name }}
+          cert-name: ${{ inputs.notation-cert-name }}
+
+      - id: verify-signature
+        name: Verify Signature
+        if: steps.decide.outputs.should-build == 'true'
+        uses: $/.github/actions/container-image-verify-signature
+        with:
+          image-ref: ${{ steps.push.outputs.digest-ref }}
+          akv-name: ${{ inputs.notation-akv-name }}
+          cert-name: ${{ inputs.notation-cert-name }}
+          cert-subject: ${{ inputs.notation-cert-subject }}
+
+      - id: cleanup-failed-publish
+        name: Clean Up Failed Published Image
+        # cancelled() is required alongside failure() — a run cancelled between push and
+        # signature verification leaves an unsigned manifest in ACR that failure()-only would
+        # miss, and the next freshness check would then pick it up as "last published".
+        if: (failure() || cancelled()) && steps.decide.outputs.should-build == 'true' && steps.version.outputs.version != ''
+        uses: $/.github/actions/container-image-cleanup-failed-publish
+        with:
+          target-acr-name: ${{ inputs.target-acr-name }}
+          target-repo: ${{ steps.meta.outputs.target-repo }}
+          version: ${{ steps.version.outputs.version }}
+
+      - id: trigger-dependents
+        name: Trigger Dependents
+        if: success() && steps.decide.outputs.should-build == 'true'
+        uses: $/.github/actions/container-image-trigger-dependents
+        with:
+          target-repo: ${{ steps.meta.outputs.target-repo }}
+          environment: ${{ inputs.environment }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}

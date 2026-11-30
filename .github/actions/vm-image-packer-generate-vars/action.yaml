@@ -1,0 +1,161 @@
+name: "Generate Packer Vars"
+description: >
+  Assembles a .pkrvars.json file for the matching packer/<os_family>/
+  template, from fields already parsed out of the manifest by
+  parse-image-metadata plus this run's CI-computed build metadata. The
+  transform itself lives in generate-packer-vars.jq — see its header.
+
+inputs:
+  parent-type:
+    description: marketplace | gallery — from parse-image-metadata
+    required: true
+  image-id:
+    required: true
+  os-family:
+    required: true
+  gallery-subscription-id:
+    description: Subscription ID containing the Azure Compute Gallery
+    required: true
+  gallery-resource-group:
+    description: Resource group containing the Azure Compute Gallery
+    required: true
+  gallery-name:
+    description: Name of the Azure Compute Gallery
+    required: true
+  target-gallery-image-definition:
+    required: true
+  replication-locations-json:
+    description: Compact JSON array, or JSON null if the manifest didn't set one — from parse-image-metadata
+    required: true
+  region:
+    description: Raw manifest region, possibly empty — from parse-image-metadata. Empty is omitted from the generated vars so Packer's own variable default applies.
+    required: true
+  private-network-name:
+    default: ""
+  private-subnet-name:
+    default: ""
+  private-network-resource-group-name:
+    default: ""
+  parent-publisher:
+    default: ""
+  parent-offer:
+    default: ""
+  parent-sku:
+    default: ""
+  parent-marketplace-version:
+    default: ""
+  parent-gallery-image-definition:
+    default: ""
+  parent-gallery-version:
+    description: Pinned parent gallery image version, empty if unset - empty is omitted so Packer's own variable default (latest) applies
+    default: ""
+  plan-name:
+    default: ""
+  plan-product:
+    default: ""
+  plan-publisher:
+    default: ""
+  vm-size:
+    description: Raw manifest vm_size, possibly empty — from parse-image-metadata. Empty is omitted so Packer's own variable default applies.
+    required: true
+  winrm-bootstrap:
+    description: Raw manifest winrm_bootstrap ("true"/"false"/empty) — from parse-image-metadata. windows only.
+    default: ""
+  tags-json:
+    description: Compact JSON object — from parse-image-metadata
+    required: true
+  ansible-roles-json:
+    description: Compact JSON array — from parse-image-metadata
+    required: true
+  ansible-vars-file:
+    default: ""
+  installer-storage-account:
+    description: Name of the Azure Storage account holding installer files (e.g. MSIs) for this environment. Empty is omitted so Packer's own variable default applies.
+    default: ""
+  installer-container:
+    description: Blob container holding installer files. Empty is omitted so the role's own default applies.
+    default: ""
+  image-build-version:
+    description: This build's computed version — see compute-image-version
+    required: true
+  parent-version:
+    description: The parent's actual currently-published version — see check-image-freshness
+    required: true
+  content-hash:
+    description: This build's content hash — see compute-content-hash
+    required: true
+  networking-mode:
+    description: public | private
+    default: public
+  storage-account-type:
+    default: ""
+  output-file:
+    description: Where to write the rendered .pkrvars.json file
+    default: /tmp/image.pkrvars.json
+
+outputs:
+  template-dir:
+    description: Which packer/<os_family> directory this build targets
+    value: ${{ steps.vars.outputs.template-dir }}
+  pkrvars-file:
+    description: Path to the rendered .pkrvars.json file (echoes output-file)
+    value: ${{ steps.vars.outputs.pkrvars-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: vars
+      name: Generate Packer Variables
+      shell: bash
+      env:
+        PARENT_TYPE: ${{ inputs.parent-type }}
+        IMAGE_ID: ${{ inputs.image-id }}
+        OS_FAMILY: ${{ inputs.os-family }}
+        GALLERY_SUBSCRIPTION_ID: ${{ inputs.gallery-subscription-id }}
+        GALLERY_RESOURCE_GROUP: ${{ inputs.gallery-resource-group }}
+        GALLERY_NAME: ${{ inputs.gallery-name }}
+        TARGET_GALLERY_IMAGE_DEFINITION: ${{ inputs.target-gallery-image-definition }}
+        REPLICATION_LOCATIONS_JSON: ${{ inputs.replication-locations-json }}
+        REGION: ${{ inputs.region }}
+        PRIVATE_NETWORK_NAME: ${{ inputs.private-network-name }}
+        PRIVATE_SUBNET_NAME: ${{ inputs.private-subnet-name }}
+        PRIVATE_NETWORK_RESOURCE_GROUP_NAME: ${{ inputs.private-network-resource-group-name }}
+        PARENT_PUBLISHER: ${{ inputs.parent-publisher }}
+        PARENT_OFFER: ${{ inputs.parent-offer }}
+        PARENT_SKU: ${{ inputs.parent-sku }}
+        PARENT_MARKETPLACE_VERSION: ${{ inputs.parent-marketplace-version }}
+        PARENT_GALLERY_IMAGE_DEFINITION: ${{ inputs.parent-gallery-image-definition }}
+        PARENT_GALLERY_VERSION: ${{ inputs.parent-gallery-version }}
+        PLAN_NAME: ${{ inputs.plan-name }}
+        PLAN_PRODUCT: ${{ inputs.plan-product }}
+        PLAN_PUBLISHER: ${{ inputs.plan-publisher }}
+        VM_SIZE: ${{ inputs.vm-size }}
+        WINRM_BOOTSTRAP: ${{ inputs.winrm-bootstrap }}
+        TAGS_JSON: ${{ inputs.tags-json }}
+        ANSIBLE_ROLES_JSON: ${{ inputs.ansible-roles-json }}
+        ANSIBLE_VARS_FILE: ${{ inputs.ansible-vars-file }}
+        INSTALLER_STORAGE_ACCOUNT: ${{ inputs.installer-storage-account }}
+        INSTALLER_CONTAINER: ${{ inputs.installer-container }}
+        IMAGE_BUILD_VERSION: ${{ inputs.image-build-version }}
+        PARENT_VERSION: ${{ inputs.parent-version }}
+        CONTENT_HASH: ${{ inputs.content-hash }}
+        NETWORKING_MODE: ${{ inputs.networking-mode }}
+        STORAGE_ACCOUNT_TYPE: ${{ inputs.storage-account-type }}
+        OUTPUT_FILE: ${{ inputs.output-file }}
+      run: |
+        set -euo pipefail
+        # Subscription of the already-authenticated az cli session (see the
+        # workflow's Azure Login step) — used for spoke build resources (temp VM,
+        # NIC, VNet), whereas gallery resources use GALLERY_SUBSCRIPTION_ID.
+        export SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+
+        jq -n \
+          --argjson tags "$TAGS_JSON" \
+          --argjson ansible_roles "$ANSIBLE_ROLES_JSON" \
+          --argjson replication_locations "$REPLICATION_LOCATIONS_JSON" \
+          -f "${{ github.action_path }}/generate-packer-vars.jq" \
+          >"$OUTPUT_FILE"
+
+        echo "Generated ${OUTPUT_FILE} for image=${IMAGE_ID} (os_family=${OS_FAMILY})"
+        echo "template-dir=packer/${OS_FAMILY}" >>"$GITHUB_OUTPUT"
+        echo "pkrvars-file=${OUTPUT_FILE}" >>"$GITHUB_OUTPUT"

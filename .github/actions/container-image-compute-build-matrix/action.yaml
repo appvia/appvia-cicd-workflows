@@ -1,0 +1,72 @@
+---
+name: "Compute Build Matrix"
+description: Discover images from build_manifests/*.yml, optionally filtered to one image_id and/or one environment
+
+inputs:
+  image-id:
+    description: >
+      Build only this image id (the manifest filename without extension).
+      A trailing .yml/.yaml is stripped if provided. Empty = every image in
+      build_manifests/.
+    required: false
+    default: ""
+  environment:
+    description: >
+      Build only for this GitHub Environment (dev|prd). Empty = every
+      environment each manifest declares in its `environments` list. Each
+      applicable (manifest x environment) pair becomes its own matrix entry.
+    required: false
+    default: ""
+
+outputs:
+  matrix:
+    description: JSON build matrix ({"include":[{id, dir, environment}, ...]})
+    value: ${{ steps.build.outputs.matrix }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: build
+      name: Build Matrix
+      shell: bash
+      env:
+        IMAGE_ID: ${{ inputs.image-id }}
+        ENVIRONMENT: ${{ inputs.environment }}
+      run: |
+        set -euo pipefail
+        entries="[]"
+
+        id_filter="$IMAGE_ID"
+        id_filter="${id_filter%.yml}"
+        id_filter="${id_filter%.yaml}"
+
+        env_filter="$ENVIRONMENT"
+        if [ -n "$env_filter" ] && [ "$env_filter" != "dev" ] && [ "$env_filter" != "prd" ]; then
+          echo "::error::environment must be 'dev', 'prd', or empty (got '$env_filter')"
+          exit 1
+        fi
+
+        for manifest in build_manifests/*.yml; do
+          id="$(basename "$manifest" .yml)"
+          dir="$(yq -r '.dockerfile_dir' "$manifest")"
+
+          if [ -n "$id_filter" ] && [ "$id" != "$id_filter" ]; then
+            continue
+          fi
+
+          while IFS= read -r env; do
+            if [ -n "$env_filter" ] && [ "$env" != "$env_filter" ]; then
+              continue
+            fi
+            entry=$(jq -n --arg id "$id" --arg dir "$dir" --arg env "$env" '{id: $id, dir: $dir, environment: $env}')
+            entries=$(jq --argjson e "$entry" '. + [$e]' <<< "$entries")
+          done < <(yq -r '.environments[]' "$manifest")
+        done
+
+        if [ "$entries" = "[]" ] && [ -n "$id_filter$env_filter" ]; then
+          echo "::error::No image found matching id '$id_filter' / environment '$env_filter'"
+          exit 1
+        fi
+
+        matrix=$(jq -c --argjson include "$entries" -n '{include: $include}')
+        echo "matrix=$matrix" >> "$GITHUB_OUTPUT"

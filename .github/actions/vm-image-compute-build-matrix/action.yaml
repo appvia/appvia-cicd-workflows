@@ -1,0 +1,64 @@
+---
+name: "Compute Build Matrix"
+description: >-
+  Scans build_manifests/*.yml, converts each to JSON (tagged with its
+  filename-derived id), explodes each manifest into one matrix entry per
+  declared environments: value (optionally narrowed to a single
+  environment), optionally filters down to a single image id, and emits the
+  result as a GitHub Actions matrix object (`{"image": [...]}`) — so the
+  calling workflow's build job can fan out one reusable-workflow run per
+  (image, environment) pair.
+
+inputs:
+  image-id-filter:
+    description: >
+      Build only this image id (the manifest filename without extension).
+      A trailing .yml/.yaml is stripped if provided. Empty = every image in
+      build_manifests/.
+    default: ""
+  environments:
+    description: >
+      Comma-separated list of environments to include (e.g. "dev,prd").
+      Empty = every environment each manifest declares in its environments:
+      field.
+    default: ""
+
+outputs:
+  matrix:
+    description: JSON matrix object, e.g. {"image":[{...},{...}]}
+    value: ${{ steps.matrix.outputs.matrix }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: matrix
+      name: Compute Build Matrix
+      shell: bash
+      env:
+        IMAGE_ID_FILTER: ${{ inputs.image-id-filter }}
+        ENVIRONMENTS: ${{ inputs.environments }}
+      run: |
+        set -euo pipefail
+        images="$(
+          for f in build_manifests/*.yml; do
+            id="$(basename "$f" .yml)"
+            yq -o=json '.' "$f" | jq -c --arg id "$id" '. + {id: $id}'
+          done | jq -sc '.'
+        )"
+        id_filter="$IMAGE_ID_FILTER"
+        id_filter="${id_filter%.yml}"
+        id_filter="${id_filter%.yaml}"
+        if [[ -n "$id_filter" ]]; then
+          images="$(echo "$images" | jq -c --arg id "$id_filter" '[.[] | select(.id == $id)]')"
+        fi
+
+        # Explode each manifest into one matrix entry per declared environment.
+        images="$(echo "$images" | jq -c '[.[] as $m | $m.environments[] | $m + {environment: .}]')"
+
+        env_filter="$ENVIRONMENTS"
+        if [[ -n "$env_filter" ]]; then
+          images="$(echo "$images" | jq -c --arg envs "$env_filter" \
+            '[.[] | select(.environment as $e | ($envs | split(",") | index($e)))]')"
+        fi
+
+        echo "matrix=$(jq -c -n --argjson images "$images" '{image: $images}')" >>"$GITHUB_OUTPUT"

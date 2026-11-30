@@ -1,0 +1,83 @@
+---
+name: "Parse Image Metadata"
+description: Derive target repo, parent ref/kind, and policy fields for one image, entirely from its build_manifests/<id>.yml
+
+inputs:
+  image-id:
+    description: The image id ("<type>-<name>"), i.e. the manifest filename without extension
+    required: true
+  image-dir:
+    description: Path to the image's Dockerfile directory, as declared in the manifest's dockerfile_dir field
+    required: true
+
+outputs:
+  type:
+    value: ${{ steps.parse.outputs.type }}
+  name:
+    value: ${{ steps.parse.outputs.name }}
+  target-repo:
+    value: ${{ steps.parse.outputs.target-repo }}
+  dockerfile:
+    value: ${{ steps.parse.outputs.dockerfile }}
+  manifest:
+    description: Path to this image's build_manifests/<id>.yml
+    value: ${{ steps.parse.outputs.manifest }}
+  structure-test-configs:
+    description: Space-separated tests/*.yml paths, resolved from the manifest's `tests` list
+    value: ${{ steps.parse.outputs.structure-test-configs }}
+  parent-kind:
+    description: internal | upstream, from manifest parent.type
+    value: ${{ steps.parse.outputs.parent-kind }}
+  parent-repo:
+    description: manifest parent.image — upstream is registry/repo, internal is a bare ACR repository path
+    value: ${{ steps.parse.outputs.parent-repo }}
+  version-major:
+    value: ${{ steps.parse.outputs.version-major }}
+  version-minor:
+    value: ${{ steps.parse.outputs.version-minor }}
+  trivy-waiver-file:
+    value: ${{ steps.parse.outputs.trivy-waiver-file }}
+  hadolint-waiver-file:
+    value: ${{ steps.parse.outputs.hadolint-waiver-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: parse
+      name: Parse Metadata
+      shell: bash
+      env:
+        IMAGE_ID: ${{ inputs.image-id }}
+        IMAGE_DIR: ${{ inputs.image-dir }}
+      run: |
+        set -euo pipefail
+        dir="$IMAGE_DIR"
+        id="$IMAGE_ID"
+        # id is "<type>-<name>"; type is always a single hyphen-free token (base | runner | app | ...),
+        # so splitting on the first hyphen is unambiguous.
+        type="${id%%-*}"
+        name="${id#*-}"
+        manifest="build_manifests/${id}.yml"
+
+        echo "type=$type" >> "$GITHUB_OUTPUT"
+        echo "name=$name" >> "$GITHUB_OUTPUT"
+        echo "target-repo=platform/${type}/${name}" >> "$GITHUB_OUTPUT"
+        echo "dockerfile=$dir/Dockerfile" >> "$GITHUB_OUTPUT"
+        echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+
+        configs=""
+        while IFS= read -r f; do
+          configs="$configs tests/$f"
+        done < <(yq -r '.tests[]' "$manifest")
+        echo "structure-test-configs=${configs# }" >> "$GITHUB_OUTPUT"
+
+        # The Dockerfile itself never declares a parent — ARG PARENT_IMAGE has no default,
+        # it's always supplied by the workflow. The manifest's `parent` block is the sole
+        # source of truth for what that image is and how to track it.
+        echo "parent-kind=$(yq -r '.parent.type' "$manifest")" >> "$GITHUB_OUTPUT"
+        echo "parent-repo=$(yq -r '.parent.image' "$manifest")" >> "$GITHUB_OUTPUT"
+
+        echo "version-major=$(yq -r '.version.major' "$manifest")" >> "$GITHUB_OUTPUT"
+        echo "version-minor=$(yq -r '.version.minor' "$manifest")" >> "$GITHUB_OUTPUT"
+        echo "trivy-waiver-file=$(yq -r '.scan.trivy_waiver_file // ""' "$manifest")" >> "$GITHUB_OUTPUT"
+        echo "hadolint-waiver-file=$(yq -r '.scan.hadolint_waiver_file // ""' "$manifest")" >> "$GITHUB_OUTPUT"

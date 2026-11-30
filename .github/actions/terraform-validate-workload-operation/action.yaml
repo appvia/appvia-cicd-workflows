@@ -1,0 +1,61 @@
+---
+name: "Validate Terraform Workload Operation"
+description: "Validate operation, replacement and destroy scope before workload discovery."
+
+inputs:
+  operation:
+    description: "apply, destroy-environments or destroy-shared."
+    required: true
+  workload-environment:
+    description: "Selected workload environment or all."
+    required: true
+  shared-working-directory:
+    description: "Shared root, or blank when disabled."
+    default: ""
+  replace-resource:
+    description: "Optional resource address to replace."
+    default: ""
+  workload:
+    description: "Workload manifest name required for destruction."
+    default: ""
+  manifest-directory:
+    description: "Repository-relative manifest directory containing dev/prd folders, used for destroy scope validation."
+    default: "terraform/workload/environments"
+  confirm-workload:
+    description: "Repeated workload name. Required only when execute-destroy is true."
+    default: ""
+  execute-destroy:
+    description: "Whether destroy plans will be applied; requires confirm-workload when true."
+    default: "false"
+  destroy-shared-resources:
+    description: "Whether shared destruction is requested."
+    default: "false"
+  environment:
+    description: "Landing-zone configuration."
+    required: true
+  working-directory:
+    description: "Per-environment Terraform root."
+    required: true
+  terraform-input-file-pattern:
+    description: "Manifest path or glob relative to the Terraform root."
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Validate operation and scope
+      shell: bash
+      env:
+        OPERATION: ${{ inputs.operation }}
+        WORKLOAD_ENVIRONMENT: ${{ inputs.workload-environment }}
+        SHARED_ROOT: ${{ inputs.shared-working-directory }}
+        REPLACE_RESOURCE: ${{ inputs.replace-resource }}
+        WORKLOAD: ${{ inputs.workload }}
+        MANIFEST_DIRECTORY: ${{ inputs.manifest-directory }}
+        CONFIRM_WORKLOAD: ${{ inputs.confirm-workload }}
+        EXECUTE_DESTROY: ${{ inputs.execute-destroy }}
+        DESTROY_SHARED: ${{ inputs.destroy-shared-resources }}
+        PLATFORM_ENVIRONMENT: ${{ inputs.environment }}
+        WORKING_DIR: ${{ inputs.working-directory }}
+        INPUT_FILE_PATTERN: ${{ inputs.terraform-input-file-pattern }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/validate-operation.sh"

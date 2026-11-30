@@ -1,0 +1,70 @@
+---
+name: "Decide Whether To Build"
+description: >-
+  Combines check-image-freshness's status, a content-hash comparison, and
+  the force-rebuild input to decide whether this run should actually build.
+  force only overrides not-stale (parent unchanged) — it can't manufacture a
+  parent version that doesn't exist yet, so parent-not-ready still skips
+  regardless. Logs why when skipping, so callers don't need a separate log
+  step.
+
+inputs:
+  status:
+    description: check-image-freshness's status output (stale | not-stale | parent-not-ready)
+    required: true
+  force-rebuild:
+    required: true
+  image-id:
+    description: Used only for the skip-reason notice
+    required: true
+  current-content-hash:
+    description: compute-content-hash's output for this run
+    required: true
+  last-content-hash:
+    description: check-image-freshness's last-content-hash output
+    required: true
+
+outputs:
+  should-build:
+    value: ${{ steps.decide.outputs.should-build }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: decide
+      name: Decide Whether To Build
+      shell: bash
+      env:
+        STATUS: ${{ inputs.status }}
+        FORCE_REBUILD: ${{ inputs.force-rebuild }}
+        IMAGE_ID: ${{ inputs.image-id }}
+        CURRENT_CONTENT_HASH: ${{ inputs.current-content-hash }}
+        LAST_CONTENT_HASH: ${{ inputs.last-content-hash }}
+      run: |
+        status="$STATUS"
+        force="$FORCE_REBUILD"
+        current_hash="$CURRENT_CONTENT_HASH"
+        last_hash="$LAST_CONTENT_HASH"
+
+        # An empty last_hash means no content-hash has ever been recorded for this image (e.g.
+        # it was migrated before this tag existed) - treat that as "changed" so at least one
+        # hash-establishing build runs, rather than "unchanged" which would make it unable to
+        # ever rebuild on a content-only change until status independently goes stale.
+        content_changed=false
+        if [[ -z "$last_hash" || "$current_hash" != "$last_hash" ]]; then
+          content_changed=true
+        fi
+
+        # parent-not-ready must short-circuit everything else: force/content-changed can't
+        # manufacture a parent version that doesn't exist yet, so a build attempt here would
+        # have no resolved parent to build against regardless of what else changed.
+        if [[ "$status" == "parent-not-ready" ]]; then
+          should_build=false
+          echo "::notice::Nothing to do for $IMAGE_ID (status=${status})"
+        elif [[ "$status" == "stale" || "$content_changed" == "true" || ( "$force" == "true" && "$status" == "not-stale" ) ]]; then
+          should_build=true
+        else
+          should_build=false
+          echo "::notice::Nothing to do for $IMAGE_ID (status=${status}, content_changed=${content_changed})"
+        fi
+        echo "should-build=${should_build}" >>"$GITHUB_OUTPUT"

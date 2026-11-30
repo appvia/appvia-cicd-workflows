@@ -1,0 +1,74 @@
+---
+name: "Docker Build"
+description: >-
+  Build the image from a resolved parent digest into the local docker daemon (no push yet ?
+  the proposal requires scan/test verification to pass before anything is published).
+
+inputs:
+  image-dir:
+    required: true
+  dockerfile:
+    required: true
+  target-repo:
+    required: true
+  target-acr-name:
+    description: Login server is always derived as <acr-name>.azurecr.io.
+    required: true
+  version:
+    required: true
+  build-args:
+    description: Newline-delimited "KEY=VALUE" pairs from render-build-args, read into a bash array (never word-split)
+    required: true
+  parent-ref:
+    description: "<repo>@<digest> to pass as --build-arg PARENT_IMAGE"
+    required: true
+  parent-digest:
+    required: true
+  content-hash:
+    required: true
+
+outputs:
+  image-ref:
+    description: Local (not-yet-pushed) image reference, already tagged with its final ACR-qualified name
+    value: ${{ steps.build.outputs.image-ref }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: build
+      name: Build Image
+      shell: bash
+      env:
+        IMAGE_DIR: ${{ inputs.image-dir }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        TARGET_REPO: ${{ inputs.target-repo }}
+        TARGET_ACR_NAME: ${{ inputs.target-acr-name }}
+        VERSION: ${{ inputs.version }}
+        BUILD_ARGS: ${{ inputs.build-args }}
+        PARENT_REF: ${{ inputs.parent-ref }}
+        PARENT_DIGEST: ${{ inputs.parent-digest }}
+        CONTENT_HASH: ${{ inputs.content-hash }}
+      run: |
+        set -euo pipefail
+        image_ref="${TARGET_ACR_NAME}.azurecr.io/${TARGET_REPO}:${VERSION}"
+
+        # Read the newline-delimited KEY=VALUE pairs into an array and build one
+        # --build-arg flag per entry — avoids word-splitting a flat string, which would let a
+        # value containing whitespace inject extra docker buildx flags.
+        build_arg_flags=()
+        while IFS= read -r kv; do
+          [ -n "$kv" ] || continue
+          build_arg_flags+=(--build-arg "$kv")
+        done <<< "$BUILD_ARGS"
+
+        docker buildx build \
+          --load \
+          -f "$DOCKERFILE" \
+          -t "$image_ref" \
+          --build-arg "PARENT_IMAGE=${PARENT_REF}" \
+          "${build_arg_flags[@]}" \
+          --label "io.appvia.image.base-digest=${PARENT_DIGEST}" \
+          --label "io.appvia.image.content-hash=${CONTENT_HASH}" \
+          "$IMAGE_DIR"
+
+        echo "image-ref=$image_ref" >> "$GITHUB_OUTPUT"

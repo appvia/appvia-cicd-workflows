@@ -1,0 +1,43 @@
+---
+name: "Compute Image Version"
+description: >-
+  Computes the next Shared Image Gallery version for a build
+  (<major>.<minor>.<YYYYMMDD><NN>), from the manifest's version.major/minor
+  and whatever versions are already published today. See
+  next-image-version.sh for the sequencing rules.
+
+inputs:
+  gallery-resource-group:
+    required: true
+  gallery-name:
+    required: true
+  target-gallery-image-definition:
+    required: true
+  version-major:
+    description: Manifest's version.major
+    required: true
+  version-minor:
+    description: Manifest's version.minor
+    required: true
+
+outputs:
+  version:
+    description: >
+      The version this run intends to publish, computed before `packer
+      build` even runs — a failure-path cleanup step needs this even if the
+      build step itself fails and image-version never gets set.
+    value: ${{ steps.version.outputs.version }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: version
+      name: Compute Image Version
+      shell: bash
+      env:
+        GALLERY_RESOURCE_GROUP: ${{ inputs.gallery-resource-group }}
+        GALLERY_NAME: ${{ inputs.gallery-name }}
+        TARGET_GALLERY_IMAGE_DEFINITION: ${{ inputs.target-gallery-image-definition }}
+        VERSION_MAJOR: ${{ inputs.version-major }}
+        VERSION_MINOR: ${{ inputs.version-minor }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/next-image-version.sh" "$GALLERY_RESOURCE_GROUP" "$GALLERY_NAME" "$TARGET_GALLERY_IMAGE_DEFINITION" "$VERSION_MAJOR" "$VERSION_MINOR"

@@ -1,0 +1,53 @@
+---
+name: "Trigger Dependents"
+description: >-
+  Immediately kicks off any manifest image built FROM the image that was
+  just published, rather than waiting for the next daily poll — standalone
+  cascade within this repo, no downstream repo or PR involved. The daily
+  poll (image-pipeline.yml's schedule trigger) still runs regardless, so a
+  dependent that isn't reachable right now (Actions outage, a repo-wide
+  concurrency limit, etc.) still self-heals on the next cycle.
+
+inputs:
+  target-gallery-image-shortname:
+    description: This image's own target_gallery.image_shortname — children reference it as their parent.gallery.image_shortname. Raw, unexpanded — env-agnostic, so the match below is correct per-environment without needing to expand either side.
+    required: true
+  environment:
+    description: The GitHub Environment (dev|prd) this build just published under — only dependents that also declare this environment are triggered, scoped to it
+    required: true
+  workflow-filename:
+    description: The filename of the workflow to trigger.
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Trigger Dependent Manifest Images
+      shell: bash
+      env:
+        TARGET_GALLERY_IMAGE_SHORTNAME: ${{ inputs.target-gallery-image-shortname }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        WORKFLOW_FILENAME: ${{ inputs.workflow-filename }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        parent="$TARGET_GALLERY_IMAGE_SHORTNAME"
+        env="$ENVIRONMENT"
+        children="$(
+          for f in build_manifests/*.yml; do
+            id="$(basename "$f" .yml)"
+            yq -o=json '.' "$f" \
+              | jq -r --arg id "$id" --arg parent "$parent" --arg env "$env" \
+                'select(.parent.type == "gallery" and .parent.gallery.image_shortname == $parent and (.environments // [] | index($env))) | $id'
+          done
+        )"
+
+        if [[ -z "$children" ]]; then
+          echo "No images are built from ${parent} for environment ${env} — nothing to trigger."
+          exit 0
+        fi
+
+        while IFS= read -r child_id; do
+          echo "Triggering ${child_id} (built from ${parent}, environment ${env})"
+          gh workflow run "$WORKFLOW_FILENAME" --repo "$GITHUB_REPOSITORY" -f image_id="$child_id"
+        done <<<"$children"

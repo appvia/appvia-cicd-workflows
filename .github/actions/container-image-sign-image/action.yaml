@@ -1,0 +1,42 @@
+---
+name: "Sign Image"
+description: >-
+  Sign the published image with Notation + Azure Key Vault. Every image is signed ?
+  this is not optional. See setup.md for the one-time Key Vault/certificate prerequisites.
+
+inputs:
+  image-ref:
+    required: true
+  akv-name:
+    description: Azure Key Vault holding the signing certificate
+    required: true
+  cert-name:
+    description: Name of the signing certificate in Key Vault
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - id: sign
+      name: Sign Image
+      shell: bash
+      env:
+        IMAGE_REF: ${{ inputs.image-ref }}
+        AKV_NAME: ${{ inputs.akv-name }}
+        CERT_NAME: ${{ inputs.cert-name }}
+      run: |
+        set -euo pipefail
+
+        # A certificate can have multiple versions — always sign with the current one.
+        key_id=$(az keyvault certificate show \
+          --vault-name "$AKV_NAME" \
+          --name "$CERT_NAME" \
+          --query 'kid' -o tsv)
+
+        notation sign \
+          --signature-format cose \
+          --id "$key_id" \
+          --plugin azure-kv \
+          --plugin-config self_signed=true \
+          --plugin-config credential_type=azurecli \
+          "$IMAGE_REF"

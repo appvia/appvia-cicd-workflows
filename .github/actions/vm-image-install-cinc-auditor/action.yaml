@@ -1,0 +1,66 @@
+---
+name: "VM Image: Install Cinc Auditor"
+description: >-
+  Install cinc-auditor (used to run compliance profiles against built VM images), pinned by
+  version. Unlike the tools installed by install-checksummed-tools, cinc-auditor's download URL
+  and checksum are not predictable from its version alone - they are resolved per-run from the
+  omnitruck metadata API - so this action resolves them first, then hands the result to
+  install-checksummed-tools (archive: deb) to reuse its download/verify/dpkg-install logic. The
+  installed package is system-wide, so caching is done here around /opt/cinc-auditor rather than
+  by the generic action.
+
+inputs:
+  version:
+    description: "cinc-auditor version to install."
+    required: true
+  enable-caching:
+    description: "Restore and save the /opt/cinc-auditor cache."
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    # cinc-auditor's omnibus package only installs to /opt, so that directory is pre-chowned to
+    # make it cacheable too, instead of relying on apt (whose /var/cache/apt/archives/{partial,lock}
+    # are root-owned and unreadable by the unprivileged actions/cache tar step).
+    - name: Prepare cinc-auditor install directory for caching
+      shell: bash
+      run: |
+        sudo mkdir -p /opt/cinc-auditor
+        sudo chown -R "$(id -u):$(id -g)" /opt/cinc-auditor
+
+    - name: Restore cinc-auditor cache
+      id: cinc_cache
+      if: inputs.enable-caching == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: /opt/cinc-auditor
+        key: cinc-auditor-${{ runner.os }}-${{ inputs.version }}
+
+    - name: Resolve cinc-auditor download
+      id: resolve
+      if: steps.cinc_cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        CINC_AUDITOR_VERSION: ${{ inputs.version }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/resolve-cinc-auditor.sh"
+
+    - name: Install cinc-auditor
+      if: steps.cinc_cache.outputs.cache-hit != 'true'
+      uses: $/.github/actions/install-checksummed-tools
+      with:
+        enable-caching: "false"
+        tools: ${{ steps.resolve.outputs.tools }}
+
+    - name: Save cinc-auditor cache
+      if: inputs.enable-caching == 'true' && steps.cinc_cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: /opt/cinc-auditor
+        key: ${{ steps.cinc_cache.outputs.cache-primary-key }}
+
+    - name: Add cinc-auditor to PATH
+      shell: bash
+      run: echo "/opt/cinc-auditor/bin" >>"${GITHUB_PATH}"

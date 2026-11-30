@@ -1,0 +1,41 @@
+---
+name: "Terraform State Check"
+description: "Check whether an initialized Terraform root has an empty or missing state."
+
+inputs:
+  working-directory:
+    description: "Directory holding the initialized root module."
+    required: false
+    default: "terraform"
+
+outputs:
+  state-empty:
+    description: "'true' when state is empty or missing; 'false' when it contains resources."
+    value: ${{ steps.check.outputs.state-empty }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Check if Terraform state is empty
+      id: check
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        set +e
+        state_output=$(terraform state list 2>&1)
+        state_exit_code=$?
+        set -e
+        if [[ ${state_exit_code} -eq 0 ]]; then
+          if [[ -n ${state_output} ]]; then
+            state_empty=false
+          else
+            state_empty=true
+          fi
+        elif grep -q 'No state file was found' <<<"${state_output}"; then
+          state_empty=true
+        else
+          echo "${state_output}" >&2
+          exit "${state_exit_code}"
+        fi
+        echo "state-empty=${state_empty}" | tee -a "${GITHUB_OUTPUT}"

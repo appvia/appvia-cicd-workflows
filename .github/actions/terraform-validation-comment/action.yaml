@@ -1,0 +1,33 @@
+---
+name: "Terraform Combined Validation Comment"
+description: "Post or update a combined PR comment from downloaded validation artifacts."
+
+inputs:
+  working-directory:
+    description: "Terraform root used to scope the comment."
+    required: true
+  environment:
+    description: "Caller environment used to scope the comment."
+    required: true
+  artifacts-directory:
+    description: "Downloaded artifacts directory, with one subdirectory per artifact."
+    required: false
+    default: "validation-results"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Export action path
+      shell: bash
+      run: echo "VALIDATION_COMMENT_ACTION_PATH=$GITHUB_ACTION_PATH" >>"$GITHUB_ENV"
+
+    - name: Post or update combined comment
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+      env:
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        ARTIFACTS_DIR: ${{ inputs.artifacts-directory }}
+      with:
+        script: |
+          const run = require(`${process.env.VALIDATION_COMMENT_ACTION_PATH}/scripts/build-comment.js`);
+          await run({ github, context, core });

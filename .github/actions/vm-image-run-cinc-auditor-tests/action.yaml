@@ -1,0 +1,44 @@
+---
+name: "Run Cinc Auditor Tests"
+description: Run ordered local and pinned remote Cinc Auditor profiles against one VM.
+
+inputs:
+  os-family:
+    required: true
+  host:
+    required: true
+  admin-username:
+    required: true
+  admin-password:
+    description: Required for os-family=windows (WinRM). Unused for Linux.
+    default: ""
+  cinc-tests-json:
+    description: Ordered test definitions from the image manifest.
+    required: true
+  profile-sources-file:
+    description: YAML registry mapping remote profile keys to pinned sources and refs.
+    required: true
+  results-directory:
+    description: Directory for one JSON result file per profile.
+    required: true
+
+outputs:
+  result:
+    description: pass | fail
+    value: ${{ steps.run.outputs.result }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: run
+      name: Run Cinc Auditor Profiles
+      shell: bash
+      env:
+        OS_FAMILY: ${{ inputs.os-family }}
+        HOST: ${{ inputs.host }}
+        ADMIN_USERNAME: ${{ inputs.admin-username }}
+        ADMIN_PASSWORD: ${{ inputs.admin-password }}
+        CINC_TESTS_JSON: ${{ inputs.cinc-tests-json }}
+        PROFILE_SOURCES_FILE: ${{ inputs.profile-sources-file }}
+        RESULTS_DIRECTORY: ${{ inputs.results-directory }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/run-cinc-auditor-tests.sh"

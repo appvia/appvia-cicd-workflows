@@ -1,0 +1,129 @@
+---
+name: Discover Terraform YAML Environments
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: "Terraform root containing the YAML input manifests."
+        required: true
+        type: string
+      terraform-input-file-pattern:
+        description: "YAML manifest path or glob relative to the Terraform root."
+        required: true
+        type: string
+      validate-all-manifests:
+        description: "Select all matching deployable manifests instead of filtering by changed files."
+        default: false
+        type: boolean
+      allow-empty-manifests:
+        description: "Return empty matrices when no deployable manifests match."
+        default: false
+        type: boolean
+      terraform-state-blob-name:
+        description: "Explicit state key template supporting {request-key} and {environment}. Blank values are rejected."
+        required: true
+        type: string
+      shared-working-directory:
+        description: "Shared-resources root. Blank disables shared-resource discovery."
+        default: ""
+        type: string
+      shared-terraform-state-blob-name:
+        description: "Shared state key template supporting {request-key}."
+        default: "{request-key}.tfstate"
+        type: string
+      runs-on:
+        description: "Runner label for discovery and generated matrix entries."
+        required: true
+        type: string
+      github-environment:
+        description: "GitHub Environment used by the discovery job."
+        required: true
+        type: string
+      install-tools:
+        description: "Install yq; otherwise verify the runner provides it."
+        default: true
+        type: boolean
+      enable-caching:
+        description: "Cache the installed yq binary."
+        default: true
+        type: boolean
+      yq-version:
+        description: "Pinned mikefarah/yq version."
+        required: true
+        type: string
+      base-sha:
+        description: "Optional base commit for filtering changed manifests."
+        default: ""
+        type: string
+      head-sha:
+        description: "Optional head commit; filtering requires both SHAs."
+        default: ""
+        type: string
+      environment-filter:
+        description: "Select one declared workload environment, or all."
+        default: "all"
+        type: string
+    outputs:
+      matrix:
+        description: "Environment matrix."
+        value: ${{ jobs.discover.outputs.matrix }}
+      has-environments:
+        description: "Whether environment entries were discovered."
+        value: ${{ jobs.discover.outputs.has-environments }}
+      shared-matrix:
+        description: "Shared-resource matrix."
+        value: ${{ jobs.discover.outputs.shared-matrix }}
+      has-shared-resources:
+        description: "Whether shared-resource entries were discovered."
+        value: ${{ jobs.discover.outputs.has-shared-resources }}
+
+jobs:
+  discover:
+    name: Discover Terraform environments
+    runs-on: ${{ inputs.runs-on }}
+    environment: ${{ inputs.github-environment }}
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      has-environments: ${{ steps.matrix.outputs.has-environments }}
+      shared-matrix: ${{ steps.matrix.outputs.shared-matrix }}
+      has-shared-resources: ${{ steps.matrix.outputs.has-shared-resources }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Full history is needed only for base/head diff filtering; all-manifest discovery needs the checked-out tree only.
+          fetch-depth: ${{ !inputs.validate-all-manifests && inputs.base-sha != '' && inputs.head-sha != '' && '0' || '1' }}
+
+      - name: Install yq
+        if: inputs.install-tools
+        uses: $/.github/actions/terraform-tools-install
+        with:
+          tools: yq
+          enable-caching: ${{ inputs.enable-caching }}
+          yq-version: ${{ inputs.yq-version }}
+          versions-hash: yq-${{ inputs.yq-version }}
+
+      - name: Verify yq (BYO Runner Only)
+        if: ${{ !inputs.install-tools }}
+        uses: $/.github/actions/verify-terraform-tools
+        with:
+          tools: yq
+
+      - name: Build environment matrices
+        id: matrix
+        uses: $/.github/actions/terraform-discover-yaml-environment
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          terraform-input-file-pattern: ${{ inputs.terraform-input-file-pattern }}
+          validate-all-manifests: ${{ inputs.validate-all-manifests }}
+          allow-empty-manifests: ${{ inputs.allow-empty-manifests }}
+          terraform-state-blob-name: ${{ inputs.terraform-state-blob-name }}
+          runs-on: ${{ inputs.runs-on }}
+          base-sha: ${{ inputs.base-sha }}
+          head-sha: ${{ inputs.head-sha }}
+          shared-working-directory: ${{ inputs.shared-working-directory }}
+          shared-terraform-state-blob-name: ${{ inputs.shared-terraform-state-blob-name }}
+          environment-filter: ${{ inputs.environment-filter }}

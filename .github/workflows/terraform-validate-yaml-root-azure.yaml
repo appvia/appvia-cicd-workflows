@@ -1,0 +1,599 @@
+---
+name: Validate YAML Terraform Root (Azure)
+
+on:
+  workflow_call:
+    inputs:
+      lock-id:
+        description: "Optional stale Terraform lock UUID for this initialized state."
+        required: false
+        default: ""
+        type: string
+      working-directory:
+        description: "Directory holding the root module."
+        required: false
+        default: "terraform"
+        type: string
+      runs-on:
+        description: "Runner label."
+        required: false
+        default: "ubuntu-2404-2core"
+        type: string
+      job-timeout-minutes:
+        description: >-
+          Job timeout in minutes, applied to every job. Raise it for slow Azure resources: an Azure
+          Firewall and similar can take around forty-five minutes on its own.
+        required: false
+        default: 90
+        type: number
+      install-tools:
+        description: >-
+          Install the toolchain when true. When false nothing is installed and the workflow instead
+          verifies that a bring-your-own runner image already provides every tool it needs, in which
+          case every version input is ignored.
+        required: false
+        default: true
+        type: boolean
+      enable-caching:
+        description: >-
+          Cache the installed tool binaries and the Terraform provider plugins between runs. Turn it
+          off to force a clean download of both.
+        required: false
+        default: true
+        type: boolean
+      node-version:
+        description: "Pinned Node.js version. Required when install-tools is true."
+        required: false
+        default: "22"
+        type: string
+      terraform-version:
+        description: "Pinned Terraform version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      tflint-version:
+        description: "Pinned TFLint version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      terraform-docs-version:
+        description: "Pinned terraform-docs version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      checkov-version:
+        description: "Pinned Checkov version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      conftest-version:
+        description: "Pinned Conftest version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      infracost-version:
+        description: "Pinned Infracost version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      commitlint-version:
+        description: "Pinned @commitlint/cli npm version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      pre-commit-version:
+        description: "Pinned pre-commit version. Required when install-tools is true."
+        required: false
+        default: ""
+        type: string
+      enable-terraform-state-check:
+        description: "Skip environment plans when the shared-resources state is empty or missing. Has no effect without shared-terraform-state-key. When false, plan regardless of state."
+        required: false
+        default: true
+        type: boolean
+      shared-working-directory:
+        description: "Shared-resources Terraform root, initialised to read the shared state. Blank disables the shared state check."
+        required: false
+        default: ""
+        type: string
+      shared-terraform-state-key:
+        description: "Blob key of the shared-resources state this environment depends on. Blank disables the shared state check."
+        required: false
+        default: ""
+        type: string
+      terraform-common-var-file:
+        description: "Shared var-file applied to every environment. Ignored when the file is absent."
+        required: false
+        default: "environments/common.tfvars"
+        type: string
+      terraform-parallelism:
+        description: >-
+          Number of resource operations Terraform runs concurrently. Left at Terraform's own default
+          of ten, which is a deliberate choice: raising it on a large landing zone tends to trip
+          Azure Resource Manager throttling and produce intermittent failures rather than a faster
+          apply.
+        required: false
+        default: 10
+        type: number
+      terraform-log-level:
+        description: >-
+          Value for TF_LOG on plan and apply. One of TRACE, DEBUG, INFO, WARN, ERROR or OFF. Blank
+          disables Terraform debug logging.
+        required: false
+        default: ""
+        type: string
+      tflint-config-file:
+        description: "TFLint configuration file. Defaults to .tflint.hcl"
+        required: false
+        default: ".tflint.hcl"
+        type: string
+      checkov-config-file:
+        description: "Checkov configuration file. Defaults to .checkov.yml."
+        required: false
+        default: ".checkov.yml"
+        type: string
+      upload-sarif:
+        description: "Upload Checkov SARIF results to GitHub Security."
+        required: false
+        default: true
+        type: boolean
+      enable-infracost:
+        description: "Run Infracost cost estimation. Requires the INFRACOST_API_KEY secret."
+        required: false
+        default: false
+        type: boolean
+      github-app-owner:
+        description: "Owner the GitHub App token is scoped to. Defaults to current org if not set."
+        required: false
+        default: ""
+        type: string
+      github-repositories:
+        description: "Repositories comma separated list of repositories to scope the GitHub App token to. Empty will be scoped to all repositories."
+        required: false
+        default: ""
+        type: string
+      github-permission-readonly:
+        description: "All permissions grants will be read-only. Any overrides on individual permissions will be ignored."
+        required: false
+        default: true
+        type: boolean
+      github-app-auth-pwsh:
+        description: "Whether to use the GitHub App login PowerShell action, used for Bootstrap only."
+        required: false
+        default: false
+        type: boolean
+      plan-kind:
+        description: "Plan kind: shared or environment."
+        required: true
+        type: string
+      terraform-environment:
+        description: "Environment declared by the YAML manifest."
+        required: true
+        type: string
+      github-environment:
+        description: "GitHub Environment used for authentication and environment secrets."
+        required: true
+        type: string
+      terraform-input-file:
+        description: "YAML manifest path relative to the Terraform root."
+        required: true
+        type: string
+      terraform-state-key:
+        description: "Resolved backend state blob key."
+        required: true
+        type: string
+      label:
+        description: "Matrix label used for plan files and evidence artifacts."
+        required: true
+        type: string
+      repository-commitlint:
+        description: "Repository-wide commitlint outcome."
+        required: true
+        type: string
+      repository-pre-commit:
+        description: "Repository-wide pre-commit outcome."
+        required: true
+        type: string
+      repository-fmt-check:
+        description: "Repository-wide Terraform formatting outcome."
+        required: true
+        type: string
+
+    secrets:
+      AZURE_CLIENT_ID:
+        description: "Azure client ID for OIDC authentication."
+        required: true
+      AZURE_TENANT_ID:
+        description: "Azure tenant ID for OIDC authentication."
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        description: "Azure subscription ID the deployment targets."
+        required: true
+      AZURE_STORAGE_RESOURCE_GROUP_NAME:
+        description: "Resource group containing the Terraform state storage account."
+        required: true
+      AZURE_STORAGE_ACCOUNT_NAME:
+        description: "Storage account containing Terraform state."
+        required: true
+      AZURE_STORAGE_CONTAINER_NAME:
+        description: "Blob container containing Terraform state. One container per repository."
+        required: true
+      AZURE_STORAGE_SUBSCRIPTION_ID:
+        description: "Subscription containing the Terraform state storage account. Defaults to AZURE_SUBSCRIPTION_ID when blank."
+        required: false
+      TERRAFORM_VARIABLES_JSON:
+        description: >-
+          JSON object of Terraform input variables, written to 20-github-secrets.auto.tfvars.json in
+          the working directory. Use it for structured values that must not be committed to
+          environments/*.tfvars. Individual TF_VAR_* secrets take precedence over it.
+        required: false
+      INFRACOST_API_KEY:
+        description: "Infracost API key. Required when enable-infracost is true."
+        required: false
+      GH_APP_ID:
+        description: "GitHub App ID used to pull private modules & auth to GitHub. Blank disables private module authentication."
+        required: false
+      GH_APP_INSTALLATION_ID:
+        description: "GitHub App Installation ID used to pull private modules & auth to GitHub. Required when GH_APP_ID is set."
+        required: false
+      GH_APP_PRIVATE_KEY:
+        description: "Private key for the GitHub App. Required when github-app-id is set."
+        required: false
+
+jobs:
+  validate:
+    name: Validate (${{ inputs.label }})
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.job-timeout-minutes }}
+    environment: ${{ inputs.github-environment }}
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+      security-events: write
+      actions: read
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 1
+
+      - name: Derive Root Label
+        id: derive_root
+        uses: $/.github/actions/derive-root-label
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          environment: ${{ inputs.terraform-environment }}
+
+      - name: Validate Tool Versions and Generate Hash
+        id: validate_versions
+        uses: $/.github/actions/validate-and-hash-tool-versions
+        with:
+          tools: "terraform tflint terraform-docs checkov conftest infracost commitlint pre-commit node"
+          install-tools: ${{ inputs.install-tools }}
+          node-version: ${{ inputs.node-version }}
+          terraform-version: ${{ inputs.terraform-version }}
+          tflint-version: ${{ inputs.tflint-version }}
+          terraform-docs-version: ${{ inputs.terraform-docs-version }}
+          checkov-version: ${{ inputs.checkov-version }}
+          conftest-version: ${{ inputs.conftest-version }}
+          infracost-version: ${{ inputs.infracost-version }}
+          commitlint-version: ${{ inputs.commitlint-version }}
+          pre-commit-version: ${{ inputs.pre-commit-version }}
+
+      - name: Configure Terraform Environment
+        id: configure_terraform_environment
+        uses: $/.github/actions/configure-terraform-environment
+        with:
+          terraform-log-level: ${{ inputs.terraform-log-level }}
+
+      - name: Install Terraform Tools
+        id: install_terraform_tools
+        if: inputs.install-tools
+        uses: $/.github/actions/terraform-tools-install
+        with:
+          tools: ${{ steps.validate_versions.outputs.tools }}
+          enable-caching: ${{ inputs.enable-caching }}
+          node-version: ${{ steps.validate_versions.outputs.node }}
+          terraform-version: ${{ steps.validate_versions.outputs.terraform }}
+          tflint-version: ${{ steps.validate_versions.outputs.tflint }}
+          terraform-docs-version: ${{ steps.validate_versions.outputs.terraform-docs }}
+          checkov-version: ${{ steps.validate_versions.outputs.checkov }}
+          conftest-version: ${{ steps.validate_versions.outputs.conftest }}
+          infracost-version: ${{ steps.validate_versions.outputs.infracost }}
+          commitlint-version: ${{ steps.validate_versions.outputs.commitlint }}
+          pre-commit-version: ${{ steps.validate_versions.outputs.pre-commit }}
+          versions-hash: ${{ steps.validate_versions.outputs.versions-hash }}
+
+      - name: Verify Installed Tools (BYO Runner Only)
+        id: verify_byo_runner
+        if: ${{ !inputs.install-tools }}
+        uses: $/.github/actions/verify-terraform-tools
+        with:
+          tools: ${{ steps.validate_versions.outputs.tools }}
+
+      - name: GitHub App Login
+        id: github_app_login
+        if: ${{ !inputs.github-app-auth-pwsh }}
+        uses: $/.github/actions/github-app-login
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          owner: ${{ inputs.github-app-owner != '' && inputs.github-app-owner || github.repository_owner }}
+          repositories: ${{ inputs.github-repositories }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          permission-readonly: ${{ inputs.github-permission-readonly }}
+
+      - name: GitHub App Login (PowerShell)
+        id: github_app_login_pwsh
+        if: ${{ inputs.github-app-auth-pwsh }}
+        uses: $/.github/actions/github-app-login-pwsh
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          app-installation-id: ${{ secrets.GH_APP_INSTALLATION_ID }}
+          owner: ${{ inputs.github-app-owner != '' && inputs.github-app-owner || github.repository_owner }}
+          repositories: ${{ inputs.github-repositories }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          permission-readonly: ${{ inputs.github-permission-readonly }}
+
+      - name: Azure Login
+        id: azure_login
+        uses: $/.github/actions/azure-login
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Write Terraform GitHub Variables
+        id: write_terraform_github_variables
+        uses: $/.github/actions/terraform-write-variables
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          variables-json: ${{ toJSON(vars) }}
+          file-name: 10-github-variables.auto.tfvars.json
+
+      - name: Write Terraform GitHub Secrets
+        id: write_terraform_variables
+        uses: $/.github/actions/terraform-write-variables
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          variables-json: ${{ toJSON(secrets) }}
+          mask-values: true
+
+      - name: Configure Terraform YAML Inputs
+        shell: bash
+        env:
+          WORKING_DIR: ${{ inputs.working-directory }}
+          INPUT_FILE: ${{ inputs.terraform-input-file }}
+          ENVIRONMENT: ${{ inputs.terraform-environment }}
+          PLAN_KIND: ${{ inputs.plan-kind }}
+        run: |
+          set -euo pipefail
+          case "${PLAN_KIND}" in
+            shared | environment) ;;
+            *)
+              echo "::error::Unsupported plan kind '${PLAN_KIND}'; expected shared or environment." >&2
+              exit 1
+              ;;
+          esac
+          source_file="${WORKING_DIR}/${INPUT_FILE}"
+
+          if [[ ! -f ${source_file} ]]; then
+            echo "::error::Terraform input file '${source_file}' was not found." >&2
+            exit 1
+          fi
+
+          printf -v yaml_file_argument '%q' "yaml_file=${INPUT_FILE}"
+          printf -v environment_argument '%q' "environment=${ENVIRONMENT}"
+          plan_arguments="-var=${yaml_file_argument}"
+          if [[ ${PLAN_KIND} == "environment" ]]; then
+            plan_arguments+=" -var=${environment_argument}"
+          fi
+          echo "TF_CLI_ARGS_plan=${plan_arguments}" | tee -a "${GITHUB_ENV}"
+
+      - name: Terraform Init
+        id: terraform_init
+        continue-on-error: true
+        uses: $/.github/actions/terraform-init-azure
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          environment: ${{ inputs.terraform-environment }}
+          terraform-state-key: ${{ inputs.terraform-state-key }}
+          allow-missing-terraform-var-file: "true"
+          terraform-common-var-file: ${{ inputs.terraform-common-var-file }}
+          enable-caching: ${{ inputs.enable-caching }}
+          backend-resource-group-name: ${{ secrets.AZURE_STORAGE_RESOURCE_GROUP_NAME }}
+          backend-storage-account-name: ${{ secrets.AZURE_STORAGE_ACCOUNT_NAME }}
+          backend-container-name: ${{ secrets.AZURE_STORAGE_CONTAINER_NAME }}
+          backend-subscription-id: ${{ secrets.AZURE_STORAGE_SUBSCRIPTION_ID }}
+          github-app-token: ${{ inputs.github-app-auth-pwsh && steps.github_app_login_pwsh.outputs.token || steps.github_app_login.outputs.token }}
+          output-file: init_output_${{ inputs.label }}.txt
+
+      - name: Terraform State Unlock
+        if: steps.terraform_init.outcome == 'success' && inputs.lock-id != ''
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          LOCK_ID: ${{ inputs.lock-id }}
+        run: terraform force-unlock -force "$LOCK_ID"
+
+      - name: Run TFLint
+        id: tflint
+        continue-on-error: true
+        uses: $/.github/actions/terraform-tflint
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          config-file: ${{ inputs.tflint-config-file }}
+          var-file: ${{ steps.terraform_init.outputs.tf-var-file }}
+          common-var-file: ${{ steps.terraform_init.outputs.tf-common-var-file }}
+          input-file: ${{ inputs.terraform-input-file }}
+          environment: ${{ inputs.plan-kind == 'environment' && inputs.terraform-environment || '' }}
+          output-file: tflint_output_${{ inputs.label }}.txt
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checkov Security Scan
+        id: checkov
+        continue-on-error: true
+        uses: $/.github/actions/terraform-checkov-scan
+        with:
+          environment: ${{ inputs.terraform-environment }}
+          working-directory: ${{ inputs.working-directory }}
+          var-file: ${{ steps.terraform_init.outputs.tf-var-file }}
+          common-var-file: ${{ steps.terraform_init.outputs.tf-common-var-file }}
+          upload-sarif: ${{ inputs.upload-sarif }}
+          config-file: ${{ inputs.checkov-config-file }}
+
+      - name: Initialise shared Terraform root for state check
+        id: shared_init
+        if: inputs.plan-kind == 'environment' && inputs.enable-terraform-state-check && inputs.shared-terraform-state-key != '' && steps.terraform_init.outcome == 'success'
+        continue-on-error: true
+        uses: $/.github/actions/terraform-init-azure
+        with:
+          working-directory: ${{ inputs.shared-working-directory }}
+          environment: ${{ inputs.terraform-environment }}
+          terraform-state-key: ${{ inputs.shared-terraform-state-key }}
+          allow-missing-terraform-var-file: "true"
+          enable-caching: ${{ inputs.enable-caching }}
+          backend-resource-group-name: ${{ secrets.AZURE_STORAGE_RESOURCE_GROUP_NAME }}
+          backend-storage-account-name: ${{ secrets.AZURE_STORAGE_ACCOUNT_NAME }}
+          backend-container-name: ${{ secrets.AZURE_STORAGE_CONTAINER_NAME }}
+          backend-subscription-id: ${{ secrets.AZURE_STORAGE_SUBSCRIPTION_ID }}
+          github-app-token: ${{ inputs.github-app-auth-pwsh && steps.github_app_login_pwsh.outputs.token || steps.github_app_login.outputs.token }}
+
+      - name: Check if shared Terraform state is empty
+        id: check_state
+        if: steps.shared_init.outcome == 'success'
+        continue-on-error: true
+        uses: $/.github/actions/terraform-state-check
+        with:
+          working-directory: ${{ inputs.shared-working-directory }}
+
+      - name: Terraform Plan
+        id: terraform_plan
+        if: steps.terraform_init.outcome == 'success' && (inputs.plan-kind == 'shared' || !inputs.enable-terraform-state-check || inputs.shared-terraform-state-key == '' || steps.check_state.outputs.state-empty != 'true')
+        continue-on-error: true
+        uses: $/.github/actions/terraform-exec
+        with:
+          command: plan
+          working-directory: ${{ inputs.working-directory }}
+          var-file: ${{ steps.terraform_init.outputs.tf-var-file }}
+          common-var-file: ${{ steps.terraform_init.outputs.tf-common-var-file }}
+          parallelism: ${{ inputs.terraform-parallelism }}
+          out-file: tfplan.${{ inputs.label }}
+          detailed-exitcode: "true"
+          convert-to-json: "true"
+          json-file: tfplan_${{ inputs.label }}.json
+          github-app-token: ${{ inputs.github-app-auth-pwsh && steps.github_app_login_pwsh.outputs.token || steps.github_app_login.outputs.token }}
+          output-file: plan_output_${{ inputs.label }}.txt
+          fail-on-error: "false"
+
+      - name: Terraform Plan Summary
+        id: terraform_plan_summary
+        if: steps.terraform_plan.outputs.json-outcome == 'success'
+        uses: $/.github/actions/terraform-plan-summary
+        with:
+          plan-json: ${{ steps.terraform_plan.outputs.json-path }}
+          title: ${{ inputs.plan-kind == 'shared' && 'Shared resources plan summary' || 'Terraform Plan Summary' }}
+          output-file: plan_summary_${{ inputs.label }}.md
+
+      - name: Generate Terraform Plan HTML Report
+        id: terraform_plan_html
+        if: steps.terraform_plan.outputs.json-outcome == 'success'
+        continue-on-error: true
+        uses: $/.github/actions/terraform-plan-report
+        with:
+          plan-json: ${{ steps.terraform_plan.outputs.json-path }}
+          output-file: plan_report_${{ inputs.label }}.html
+
+      - name: OPA Local Policy Check
+        id: opa_local
+        if: steps.terraform_plan.outputs.json-outcome == 'success'
+        continue-on-error: true
+        uses: $/.github/actions/terraform-opa-check
+        with:
+          policies-directory: policies/opa
+          plan-json: ${{ steps.terraform_plan.outputs.json-path }}
+          verify-output-file: rego_validate_local_output_${{ inputs.label }}.txt
+          test-output-file: opa_local_output_${{ inputs.label }}.txt
+
+      - name: Infracost (If Enabled)
+        id: infracost
+        if: inputs.enable-infracost && steps.terraform_plan.outputs.json-outcome == 'success' && env.INFRACOST_API_KEY != ''
+        continue-on-error: true
+        env:
+          INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+        uses: $/.github/actions/infracost-breakdown
+        with:
+          plan-json-path: ${{ inputs.working-directory }}/tfplan_${{ inputs.label }}.json
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+          output-file: infracost_${{ inputs.label }}.txt
+
+      - name: Collect Step Outcomes
+        id: collect_step_outcomes
+        uses: $/.github/actions/collect-check-outcomes
+        with:
+          environment: ${{ inputs.plan-kind == 'shared' && 'shared' || inputs.terraform-environment }}
+          var-file: ${{ inputs.terraform-input-file }}
+          root: ${{ steps.derive_root.outputs.root }}
+          commitlint: ${{ inputs.repository-commitlint }}
+          pre-commit: ${{ inputs.repository-pre-commit }}
+          fmt-check: ${{ inputs.repository-fmt-check }}
+          tflint: ${{ steps.tflint.outcome }}
+          init: ${{ steps.terraform_init.outcome }}
+          plan: ${{ steps.terraform_plan.outcome }}
+          plan-json: ${{ steps.terraform_plan.outcome == 'skipped' && 'skipped' || steps.terraform_plan.outputs.json-outcome }}
+          plan-exit: ${{ steps.terraform_plan.outputs.exit-code }}
+          plan-skip-reason: ${{ steps.check_state.outputs.state-empty == 'true' && 'Plan skipped due to first run (no Terraform state yet, so shared resources have not been applied)' || '' }}
+          checkov: ${{ steps.checkov.outputs.outcome || steps.checkov.outcome }}
+          opa-local: ${{ steps.opa_local.outputs.outcome || steps.opa_local.outcome }}
+          infracost: ${{ steps.infracost.outcome }}
+          output-file: outcomes_${{ steps.derive_root.outputs.file-label }}-${{ inputs.label }}.json
+
+      - name: Upload Plan Outputs
+        id: upload_plan_outputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: validation-plan-outputs-${{ steps.derive_root.outputs.file-label }}-${{ inputs.label }}
+          path: |
+            outcomes_${{ steps.derive_root.outputs.file-label }}-${{ inputs.label }}.json
+            init_output_${{ inputs.label }}.txt
+            tflint_output_${{ inputs.label }}.txt
+            plan_output_${{ inputs.label }}.txt
+            plan_report_${{ inputs.label }}.html
+            plan_summary_${{ inputs.label }}.md
+            checkov_output_${{ inputs.terraform-environment }}.txt
+            rego_validate_local_output_${{ inputs.label }}.txt
+            opa_local_output_${{ inputs.label }}.txt
+            infracost_${{ inputs.label }}.txt
+          if-no-files-found: warn
+          retention-days: 14
+          compression-level: 9
+
+      - name: Final Result
+        id: final_result
+        if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: $/.github/actions/pull-request-gate
+        with:
+          results: |
+            Commitlint (Repo checks)=${{ inputs.plan-kind == 'shared' && 'skipped' || inputs.repository-commitlint }}
+            Pre-commit (Repo checks)=${{ inputs.plan-kind == 'shared' && 'skipped' || inputs.repository-pre-commit }}
+            Terraform format check (Repo checks)=${{ inputs.plan-kind == 'shared' && 'skipped' || inputs.repository-fmt-check }}
+            TFLint=${{ steps.tflint.outcome }}
+            Terraform init=${{ steps.terraform_init.outcome }}
+            Terraform state check=${{ steps.check_state.outcome }}
+            Terraform plan=${{ steps.terraform_plan.outputs.failed == 'true' && 'failure' || steps.terraform_plan.outcome }}
+            Terraform plan (JSON)=${{ steps.terraform_plan.outcome == 'skipped' && 'skipped' || steps.terraform_plan.outputs.json-outcome }}
+            Checkov security scan=${{ steps.checkov.outputs.outcome || steps.checkov.outcome }}
+            OPA local policy check=${{ steps.opa_local.outputs.outcome || steps.opa_local.outcome }}
+            Infracost=${{ steps.infracost.outcome }}
+
+      - name: Cleanup Terraform Plan Files and Variables
+        id: cleanup_terraform_plan_files_and_variables
+        if: always()
+        uses: $/.github/actions/terraform-cleanup
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          plan-files: tfplan.${{ inputs.label }} tfplan_${{ inputs.label }}.json
+          terraform-variable-names: ${{ steps.write_terraform_variables.outputs.exported }}
+          variable-files: ${{ steps.write_terraform_variables.outputs.file }}

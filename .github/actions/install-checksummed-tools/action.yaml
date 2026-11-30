@@ -1,0 +1,85 @@
+---
+name: "Install Checksummed Tools"
+description: >-
+  Generic, data-driven installer for pinned CLI tools distributed as a single binary or a
+  zip/tar.gz archive. Every entry is downloaded and checksum-verified before use, then placed on
+  PATH — the same download/verify/extract/cache shape terraform, VM-image and container-image
+  tooling all need, implemented once instead of once per domain. A tool resolving its own
+  URL/checksum dynamically (e.g. an omnitruck-style metadata lookup), or installed via a package
+  manager (pip/npm) that already verifies integrity itself, does not fit this shape and should be
+  installed by the caller as its own step instead.
+
+inputs:
+  tools:
+    description: >-
+      JSON array, one object per tool:
+        - name: human-readable tool name, used for logging and the installed binary's filename
+          version: version string (informational; used by the caller to build url/checksum-url)
+          url: direct download URL for the binary, archive or .deb package
+          archive: "zip", "tar.gz", "none" (a bare binary download) or "deb" (a Debian package,
+            installed system-wide via `dpkg -i` after verification - there is no PATH entry or
+            cacheable install directory for this case; the caller owns caching whatever path the
+            package installs into, e.g. an omnitruck-resolved tool like cinc-auditor)
+          binary: filename the executable is installed as, and placed on PATH under. Not used for
+            archive: deb.
+          archive-member: filename of the executable inside the archive (zip/tar.gz only), when it
+            differs from binary - e.g. an asset named "infracost-linux-amd64" that should be
+            installed as "infracost". Defaults to binary. Ignored for archive: none/deb, where the
+            download itself is used directly.
+          checksum-url: URL of a checksums file containing a line for the downloaded archive/binary
+            filename (e.g. a SHA256SUMS or checksums.txt release asset). Mutually exclusive with
+            checksum. When checksum-order-url and checksum-algorithm are set, this is a
+            multi-algorithm, column-based checksums manifest instead.
+          checksum-order-url: URL of the file that maps algorithms to columns in a multi-algorithm
+            checksums manifest. Requires checksum-url and checksum-algorithm.
+          checksum-algorithm: Hash algorithm to extract from a multi-algorithm checksums manifest.
+            Only SHA-256 is supported. Requires checksum-url and checksum-order-url.
+          checksum: literal SHA-256 checksum of the download. Use for a tool with no fetchable
+            checksums file (e.g. a plugin pinned by a single published hash). Mutually exclusive
+            with checksum-url, checksum-order-url and checksum-algorithm. Pair this with a
+            renovate regex manager that updates version and checksum together, so they can never
+            drift apart.
+      Every entry must use exactly one checksum mode: checksum; checksum-url; or checksum-url
+      with checksum-order-url and checksum-algorithm.
+    required: true
+  enable-caching:
+    description: "Restore and save the installed tool cache."
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve tool list
+      id: resolve
+      shell: bash
+      env:
+        TOOLS_JSON: ${{ inputs.tools }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/resolve-tools.sh"
+
+    - name: Restore tool cache
+      id: tools_cache
+      if: inputs.enable-caching == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ~/.local/checksummed-tools
+        key: checksummed-tools-${{ runner.os }}-${{ steps.resolve.outputs.cache-key }}
+
+    - name: Install tools
+      if: steps.tools_cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        TOOLS_FILE: ${{ steps.resolve.outputs.tools-file }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/install-tools.sh"
+
+    - name: Save tool cache
+      if: inputs.enable-caching == 'true' && steps.tools_cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: ~/.local/checksummed-tools
+        key: ${{ steps.tools_cache.outputs.cache-primary-key }}
+
+    - name: Add installed tools to PATH
+      shell: bash
+      run: echo "${HOME}/.local/checksummed-tools" >>"${GITHUB_PATH}"

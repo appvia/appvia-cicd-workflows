@@ -1,0 +1,66 @@
+---
+name: "Verify Signature"
+description: >-
+  Prove signature verification actually succeeds end-to-end, rather than trusting the sign
+  step's exit code. Runners are ephemeral, so the trust store and trust policy are rebuilt
+  every run from the live certificate in Key Vault — never from a copy committed to the repo.
+
+inputs:
+  image-ref:
+    required: true
+  akv-name:
+    required: true
+  cert-name:
+    required: true
+  cert-subject:
+    description: X.509 subject of the signing certificate, as created in Key Vault (see setup.md)
+    required: true
+  registry-scope:
+    description: Notation trust policy registryScopes entry — "*" covers every repository in the registry
+    required: false
+    default: "*"
+
+runs:
+  using: "composite"
+  steps:
+    - id: verify
+      name: Verify Signature
+      shell: bash
+      env:
+        IMAGE_REF: ${{ inputs.image-ref }}
+        AKV_NAME: ${{ inputs.akv-name }}
+        CERT_NAME: ${{ inputs.cert-name }}
+        CERT_SUBJECT: ${{ inputs.cert-subject }}
+        REGISTRY_SCOPE: ${{ inputs.registry-scope }}
+      run: |
+        set -euo pipefail
+
+        cert_path="$(mktemp -d)/ca.pem"
+        az keyvault certificate download \
+          --vault-name "$AKV_NAME" \
+          --name "$CERT_NAME" \
+          --file "$cert_path"
+
+        store_name="$CERT_NAME"
+        notation cert add --type ca --store "$store_name" "$cert_path"
+
+        policy_path="$(mktemp)"
+        jq -n \
+          --arg registryScope "$REGISTRY_SCOPE" \
+          --arg trustStore "ca:${store_name}" \
+          --arg trustedIdentity "x509.subject: ${CERT_SUBJECT}" \
+          '{
+            version: "1.0",
+            trustPolicies: [
+              {
+                name: "golden-containers",
+                registryScopes: [$registryScope],
+                signatureVerification: { level: "strict" },
+                trustStores: [$trustStore],
+                trustedIdentities: [$trustedIdentity]
+              }
+            ]
+          }' > "$policy_path"
+        notation policy import "$policy_path" --force
+
+        notation verify "$IMAGE_REF"

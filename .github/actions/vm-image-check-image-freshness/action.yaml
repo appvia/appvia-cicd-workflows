@@ -1,0 +1,164 @@
+name: "Check Image Freshness"
+description: >-
+  Determines if an image's parent has published a newer version since
+  the last build. Works the same for a marketplace parent and for a
+  gallery parent — only the Azure CLI query differs.
+
+inputs:
+  image-id:
+    description: parse-image-metadata's image-id — used only for the status log line
+    required: true
+  parent-type:
+    description: marketplace | gallery — selects which Azure CLI query below runs
+    required: true
+  gallery-subscription-id:
+    description: Subscription ID containing the Azure Compute Gallery
+    required: true
+  gallery-resource-group:
+    description: Resource group containing the Azure Compute Gallery
+    required: true
+  gallery-name:
+    description: Name of the Azure Compute Gallery
+    required: true
+  target-gallery-image-definition:
+    description: Image definition name for this build's output
+    required: true
+  parent-publisher:
+    description: Marketplace parent's publisher (parent-type=marketplace only)
+    default: ""
+  parent-offer:
+    default: ""
+  parent-sku:
+    default: ""
+  parent-gallery-image-definition:
+    description: Source gallery image_definition (parent-type=gallery only)
+    default: ""
+  parent-gallery-version:
+    description: Pinned parent gallery image version (parent-type=gallery only). When set, this exact version is the parent version instead of the latest published one; it must exist. Empty tracks the latest.
+    default: ""
+
+outputs:
+  status:
+    description: stale | not-stale | parent-not-ready
+    value: ${{ steps.check.outputs.status }}
+  is-stale:
+    description: "true when a rebuild should run (status == stale)"
+    value: ${{ steps.check.outputs.is-stale }}
+  parent-version:
+    description: The parent's current published version (marketplace or gallery)
+    value: ${{ steps.check.outputs.parent-version }}
+  last-content-hash:
+    description: built_from_content_hash tag on our last published version, if any
+    value: ${{ steps.check.outputs.last-content-hash }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: check
+      name: Check Parent Image Version
+      shell: bash
+      env:
+        IMAGE_ID: ${{ inputs.image-id }}
+        PARENT_TYPE: ${{ inputs.parent-type }}
+        GALLERY_SUBSCRIPTION_ID: ${{ inputs.gallery-subscription-id }}
+        GALLERY_RESOURCE_GROUP: ${{ inputs.gallery-resource-group }}
+        GALLERY_NAME: ${{ inputs.gallery-name }}
+        TARGET_GALLERY_IMAGE_DEFINITION: ${{ inputs.target-gallery-image-definition }}
+        PARENT_PUBLISHER: ${{ inputs.parent-publisher }}
+        PARENT_OFFER: ${{ inputs.parent-offer }}
+        PARENT_SKU: ${{ inputs.parent-sku }}
+        PARENT_GALLERY_IMAGE_DEFINITION: ${{ inputs.parent-gallery-image-definition }}
+        PARENT_GALLERY_VERSION: ${{ inputs.parent-gallery-version }}
+      run: |
+        set -euo pipefail
+        image_id="$IMAGE_ID"
+        parent_type="$PARENT_TYPE"
+        gallery_sub_id="$GALLERY_SUBSCRIPTION_ID"
+        gallery_rg="$GALLERY_RESOURCE_GROUP"
+        gallery_name="$GALLERY_NAME"
+        target_image_definition="$TARGET_GALLERY_IMAGE_DEFINITION"
+
+        # What did we last build, if anything? Capture az's own exit status and stderr
+        # separately from the "image definition has zero versions yet" case — both currently
+        # collapse to the same `|| echo null`, so an auth/throttling/outage failure here would
+        # otherwise be indistinguishable from "no versions published yet" and silently report
+        # parent-not-ready or stale instead of erroring.
+        if ! our_versions_raw=$(az sig image-version list \
+          --subscription "$gallery_sub_id" \
+          --resource-group "$gallery_rg" \
+          --gallery-name "$gallery_name" \
+          --gallery-image-definition "$target_image_definition" \
+          --query "sort_by([], &publishingProfile.publishedDate)[-1]" -o json 2>&1); then
+          if [[ "$our_versions_raw" == *"was not found"* || "$our_versions_raw" == *"ResourceNotFound"* ]]; then
+            our_versions="null"
+          else
+            echo "::error::az sig image-version list failed for our own gallery image definition:" >&2
+            echo "$our_versions_raw" >&2
+            exit 1
+          fi
+        else
+          our_versions="$our_versions_raw"
+        fi
+        our_latest_version="$(echo "$our_versions" | jq -r '.name // empty')"
+        our_built_from="$(echo "$our_versions" | jq -r '.tags.built_from_parent_version // empty')"
+        our_content_hash="$(echo "$our_versions" | jq -r '.tags.built_from_content_hash // empty')"
+
+        if [[ "$parent_type" == "marketplace" ]]; then
+          publisher="$PARENT_PUBLISHER"; offer="$PARENT_OFFER"; sku="$PARENT_SKU"
+          parent_version="$(az vm image list --publisher "$publisher" --offer "$offer" --sku "$sku" \
+            --all --query "sort_by([], &version)[-1].version" -o tsv)"
+        else
+          parent_definition="$PARENT_GALLERY_IMAGE_DEFINITION"
+          # Same distinction as the "our own gallery" lookup above: a genuinely empty parent
+          # gallery image definition (no versions published yet) is parent-not-ready, but an
+          # az CLI failure (auth, throttling, outage) must abort rather than look identical.
+          if [[ -n "$PARENT_GALLERY_VERSION" ]]; then
+            # Pinned parent: that exact version is the parent, so a bump of the pin (e.g. by
+            # Renovate) differs from built_from_parent_version and triggers a rebuild.
+            if ! pinned_raw=$(az sig image-version show \
+              --subscription "$gallery_sub_id" \
+              --resource-group "$gallery_rg" \
+              --gallery-name "$gallery_name" \
+              --gallery-image-definition "$parent_definition" \
+              --gallery-image-version "$PARENT_GALLERY_VERSION" \
+              --query name -o tsv 2>&1); then
+              echo "::error::Pinned parent gallery image version ${PARENT_GALLERY_VERSION} of ${parent_definition} could not be read (a pin that doesn't exist is a manifest error):" >&2
+              echo "$pinned_raw" >&2
+              exit 1
+            fi
+            parent_latest="$pinned_raw"
+          elif ! parent_latest_raw=$(az sig image-version list \
+            --subscription "$gallery_sub_id" \
+            --resource-group "$gallery_rg" \
+            --gallery-name "$gallery_name" \
+            --gallery-image-definition "$parent_definition" \
+            --query "sort_by([], &publishingProfile.publishedDate)[-1].name" -o tsv 2>&1); then
+            if [[ "$parent_latest_raw" == *"was not found"* || "$parent_latest_raw" == *"ResourceNotFound"* ]]; then
+              parent_latest=""
+            else
+              echo "::error::az sig image-version list failed for parent gallery image definition:" >&2
+              echo "$parent_latest_raw" >&2
+              exit 1
+            fi
+          else
+            parent_latest="$parent_latest_raw"
+          fi
+          parent_version="$parent_latest"
+        fi
+
+        if [[ -z "$parent_version" ]]; then
+          echo "Parent for ${image_id} has no published version yet — skipping until next poll."
+          status=parent-not-ready
+        elif [[ -z "$our_latest_version" || "$parent_version" != "$our_built_from" ]]; then
+          status=stale
+        else
+          status=not-stale
+        fi
+
+        echo "image=${image_id} parent_type=${parent_type} parent_version=${parent_version:-<none>} our_built_from=${our_built_from:-<none>} status=${status}"
+        {
+          echo "status=${status}"
+          echo "is-stale=$([[ "$status" == "stale" ]] && echo true || echo false)"
+          echo "parent-version=${parent_version}"
+          echo "last-content-hash=${our_content_hash}"
+        } >>"$GITHUB_OUTPUT"

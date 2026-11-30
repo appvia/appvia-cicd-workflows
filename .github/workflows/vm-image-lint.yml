@@ -1,0 +1,113 @@
+---
+name: VM Image Lint
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: "Runner label."
+        required: false
+        default: "ubuntu-2404-2core"
+        type: string
+      job-timeout-minutes:
+        description: >-
+          Job timeout in minutes, applied to every job. Raise it for slow Azure resources: an Azure
+          Firewall and similar can take around forty-five minutes on its own.
+        required: false
+        default: 90
+        type: number
+      gitleaks-version:
+        description: "gitleaks/gitleaks version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=gitleaks/gitleaks
+        default: "8.30.0"
+      ansible-lint-version:
+        description: "ansible-lint version to install (via pip)."
+        required: false
+        type: string
+        # renovate: datasource=pypi depName=ansible-lint
+        default: "26.9.0"
+      commitlint-version:
+        description: "@commitlint/cli version to run (via npx)."
+        required: false
+        type: string
+        # renovate: datasource=npm depName=@commitlint/cli
+        default: "21.2.3"
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Linting and Validation
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.job-timeout-minutes }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - id: setup-ansible
+        name: Setup Ansible
+        if: always()
+        uses: $/.github/actions/vm-image-setup-ansible
+
+      - id: install-build-tooling
+        name: Install Build Tooling
+        if: always()
+        uses: $/.github/actions/vm-image-install-build-tooling
+        with:
+          gitleaks-version: ${{ inputs.gitleaks-version }}
+          ansible-lint-version: ${{ inputs.ansible-lint-version }}
+
+      - id: gitleaks
+        name: Run Gitleaks
+        if: always()
+        run: gitleaks detect --source . --config .gitleaks.toml --redact
+
+      - id: pre-commit
+        name: Run Pre-commit Hooks
+        if: always()
+        uses: $/.github/actions/pre-commit-check
+        with:
+          skip: gitleaks
+          continue-on-error: "true"
+
+      - id: ansible-lint
+        name: Ansible Lint
+        if: always()
+        run: ansible-lint --profile production ansible/
+
+      - id: commitlint
+        name: Lint Commit Messages
+        if: always()
+        shell: bash
+        env:
+          COMMITLINT_VERSION: ${{ inputs.commitlint-version }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            npx --yes "@commitlint/cli@${COMMITLINT_VERSION}" \
+              --config .commitlintrc.yml \
+              --from "$BASE_SHA" \
+              --to "$HEAD_SHA"
+          else
+            npx --yes "@commitlint/cli@${COMMITLINT_VERSION}" \
+              --config .commitlintrc.yml \
+              --last
+          fi
+
+      - name: Final Result Gate
+        if: always()
+        uses: $/.github/actions/pull-request-gate
+        with:
+          results: |
+            Gitleaks=${{ steps.gitleaks.outcome }}
+            Pre-commit Hooks=${{ steps.pre-commit.outcome }}
+            Ansible Lint=${{ steps.ansible-lint.outcome }}
+            Commit Messages=${{ steps.commitlint.outcome }}

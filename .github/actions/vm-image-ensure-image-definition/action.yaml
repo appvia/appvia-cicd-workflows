@@ -1,0 +1,173 @@
+name: "Ensure Target Gallery Image Definition"
+description: >
+  Creates the target Shared Image Gallery image definition if it doesn't
+  already exist, so a brand-new manifest doesn't need the definition
+  pre-provisioned out-of-band before its first build. Safe/idempotent to
+  re-run - a no-op once the definition exists. When the manifest declares a
+  top-level plan:, the definition is created with that purchasePlan - Azure
+  rejects capturing a plan-bearing build VM into a definition whose
+  purchasePlan differs. purchasePlan is immutable, so if an existing
+  definition's plan doesn't match the manifest this fails fast rather than
+  letting the build reach the capture step. Must run AFTER
+  ensure-marketplace-terms: creating/capturing into a definition whose
+  identity chains back to a plan-gated marketplace image can fail if the
+  Plan agreement isn't accepted first.
+
+inputs:
+  gallery-subscription-id:
+    description: Subscription ID containing the Azure Compute Gallery
+    required: true
+  gallery-resource-group:
+    required: true
+  gallery-name:
+    required: true
+  target-gallery-image-definition:
+    description: Full expanded gallery image definition name (parse-image-metadata's target-gallery-image-definition)
+    required: true
+  image-id:
+    description: Manifest id - used as the default --offer if target_gallery.offer is unset
+    required: true
+  image-shortname:
+    description: parse-image-metadata's target-gallery-image-shortname - used as the default --sku if target_gallery.sku is unset
+    required: true
+  os-family:
+    description: linux | windows
+    required: true
+  region:
+    description: Raw manifest region, possibly empty - falls back to uksouth
+    default: ""
+  publisher:
+    description: Raw target_gallery.publisher, empty if unset - defaults to "appvia"
+    default: ""
+  offer:
+    description: Raw target_gallery.offer, empty if unset - defaults to image-id
+    default: ""
+  sku:
+    description: Raw target_gallery.sku, empty if unset - defaults to image-shortname
+    default: ""
+  hyper-v-generation:
+    description: Raw target_gallery.hyper_v_generation, empty if unset - defaults to V2
+    default: ""
+  tags-json:
+    description: Compact JSON object of manifest tags (parse-image-metadata's tags-json output) - required by policy on resource creation
+    required: true
+  plan-required:
+    description: parse-image-metadata's plan-required ("true"/"false")
+    required: true
+  plan-name:
+    default: ""
+  plan-product:
+    default: ""
+  plan-publisher:
+    default: ""
+  pre-provisioned:
+    description: >-
+      Set to "true" when the definition is provisioned out-of-band (e.g. by vending) and the build identity may not create it. A missing definition then fails fast instead of being created; an existing one is still checked for a matching purchasePlan. Default "false" keeps create-if-missing.
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - id: ensure
+      name: Ensure Target Gallery Image Definition
+      shell: bash
+      env:
+        GALLERY_SUBSCRIPTION_ID: ${{ inputs.gallery-subscription-id }}
+        GALLERY_RG: ${{ inputs.gallery-resource-group }}
+        GALLERY_NAME: ${{ inputs.gallery-name }}
+        IMAGE_DEFINITION: ${{ inputs.target-gallery-image-definition }}
+        OS_FAMILY: ${{ inputs.os-family }}
+        HYPER_V_GENERATION_IN: ${{ inputs.hyper-v-generation }}
+        PUBLISHER_IN: ${{ inputs.publisher }}
+        OFFER_IN: ${{ inputs.offer }}
+        IMAGE_ID: ${{ inputs.image-id }}
+        SKU_IN: ${{ inputs.sku }}
+        IMAGE_SHORTNAME: ${{ inputs.image-shortname }}
+        REGION_IN: ${{ inputs.region }}
+        TAGS_JSON: ${{ inputs.tags-json }}
+        PLAN_REQUIRED: ${{ inputs.plan-required }}
+        PLAN_NAME: ${{ inputs.plan-name }}
+        PLAN_PRODUCT: ${{ inputs.plan-product }}
+        PLAN_PUBLISHER: ${{ inputs.plan-publisher }}
+        PRE_PROVISIONED: ${{ inputs.pre-provisioned }}
+      run: |
+        set -euo pipefail
+        gallery_sub_id="$GALLERY_SUBSCRIPTION_ID"
+        gallery_rg="$GALLERY_RG"
+        gallery_name="$GALLERY_NAME"
+        image_definition="$IMAGE_DEFINITION"
+
+        expected_plan="null"
+        if [[ "$PLAN_REQUIRED" == "true" ]]; then
+          expected_plan="$(jq -cn --arg name "$PLAN_NAME" --arg product "$PLAN_PRODUCT" --arg publisher "$PLAN_PUBLISHER" \
+            '{name: $name, product: $product, publisher: $publisher}')"
+        fi
+
+        if existing="$(az sig image-definition show \
+          --subscription "$gallery_sub_id" \
+          --resource-group "$gallery_rg" \
+          --gallery-name "$gallery_name" \
+          --gallery-image-definition "$image_definition" \
+          -o json 2>&1)"; then
+          actual_plan="$(echo "$existing" | jq -c 'if .purchasePlan then {name: .purchasePlan.name, product: .purchasePlan.product, publisher: .purchasePlan.publisher} else null end')"
+          if [[ "$actual_plan" != "$expected_plan" ]]; then
+            echo "::error::Gallery image definition ${image_definition} has purchasePlan ${actual_plan} but the manifest's plan: is ${expected_plan}. purchasePlan is immutable and Azure will reject capturing the build VM into it - delete and recreate the definition (it must have no image versions) before re-running." >&2
+            exit 1
+          fi
+          echo "Gallery image definition ${image_definition} already exists with matching purchasePlan - nothing to do."
+          exit 0
+        elif [[ "$existing" != *"was not found"* && "$existing" != *"ResourceNotFound"* ]]; then
+          echo "::error::az sig image-definition show failed for ${image_definition}:" >&2
+          echo "$existing" >&2
+          exit 1
+        fi
+
+        if [[ "$PRE_PROVISIONED" == "true" ]]; then
+          echo "::error::Gallery image definition ${image_definition} doesn't exist in gallery ${gallery_name} (${gallery_rg}) and pre-provisioned is set, so the build will not create it. Provision it first (e.g. via vending) and re-run." >&2
+          exit 1
+        fi
+
+        os_type="Linux"
+        if [[ "$OS_FAMILY" == "windows" ]]; then
+          os_type="Windows"
+        fi
+
+        hyper_v_generation="$HYPER_V_GENERATION_IN"
+        [[ -z "$hyper_v_generation" ]] && hyper_v_generation="V2"
+
+        publisher="$PUBLISHER_IN"
+        [[ -z "$publisher" ]] && publisher="appvia"
+
+        offer="$OFFER_IN"
+        [[ -z "$offer" ]] && offer="$IMAGE_ID"
+
+        sku="$SKU_IN"
+        [[ -z "$sku" ]] && sku="$IMAGE_SHORTNAME"
+
+        location="$REGION_IN"
+        [[ -z "$location" ]] && location="uksouth"
+
+        # Every key in the manifest's tags: block, passed through as-is - same
+        # approach as deploy-test-vm, so a newly-created image definition
+        # satisfies the same mandatory-tag Azure Policy as every other
+        # resource this pipeline creates.
+        tags=()
+        while IFS=$'\t' read -r tag_key tag_value; do
+          tags+=("${tag_key}=${tag_value}")
+        done < <(echo "$TAGS_JSON" | jq -r 'to_entries[] | [.key, .value] | @tsv')
+
+        plan_args=()
+        if [[ "$PLAN_REQUIRED" == "true" ]]; then
+          plan_args=(--plan-name "$PLAN_NAME" --plan-product "$PLAN_PRODUCT" --plan-publisher "$PLAN_PUBLISHER")
+        fi
+
+        echo "::warning::Gallery image definition ${image_definition} doesn't exist - creating it (os-type=${os_type}, hyper-v-generation=${hyper_v_generation}, identifier=${publisher}/${offer}/${sku}, location=${location}, purchase-plan=${expected_plan})."
+        az sig image-definition create \
+          --subscription "$gallery_sub_id" \
+          --resource-group "$gallery_rg" \
+          --gallery-name "$gallery_name" \
+          --gallery-image-definition "$image_definition" \
+          --publisher "$publisher" --offer "$offer" --sku "$sku" \
+          --os-type "$os_type" --hyper-v-generation "$hyper_v_generation" \
+          "${plan_args[@]}" \
+          --location "$location" --tags "${tags[@]}" >/dev/null

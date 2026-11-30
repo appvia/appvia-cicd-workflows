@@ -1,0 +1,46 @@
+---
+name: "Clean Up Failed Publish"
+description: "Best-effort removal of a half-published ACR manifest after a failed build, so the next freshness check doesn't pick it up"
+
+inputs:
+  target-acr-name:
+    required: true
+  target-repo:
+    required: true
+  version:
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - id: cleanup
+      name: Delete Failed Publish Manifest
+      shell: bash
+      env:
+        TARGET_ACR_NAME: ${{ inputs.target-acr-name }}
+        TARGET_REPO: ${{ inputs.target-repo }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        # Delete the manifest itself, not just the tag — untagging alone leaves the
+        # (possibly unsigned/unverified) manifest retrievable by digest, which would
+        # violate the requirement that every published artifact be signed. The version
+        # tag computed for this run is unique per build (see compute-image-version), so
+        # this only ever removes the manifest from this failed run, never a prior
+        # successfully published version.
+        #
+        # No blanket `|| true` here deliberately: this step only runs when the build already
+        # failed (per the caller's `if:`), so a failure to clean up the half-published manifest
+        # must surface loudly rather than leave an unsigned manifest silently retrievable by
+        # digest. The one expected "failure" is the manifest never having been pushed at all
+        # (e.g. the build failed before `docker push`) — that's a no-op, not an error, so it's
+        # the only case still swallowed.
+        if ! az acr repository show --name "$TARGET_ACR_NAME" --image "${TARGET_REPO}:${VERSION}" >/dev/null 2>&1; then
+          echo "::notice::${TARGET_REPO}:${VERSION} was never published — nothing to clean up"
+          exit 0
+        fi
+
+        az acr repository delete \
+          --name "$TARGET_ACR_NAME" \
+          --image "${TARGET_REPO}:${VERSION}" \
+          --yes

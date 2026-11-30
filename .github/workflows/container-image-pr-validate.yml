@@ -1,0 +1,182 @@
+---
+name: Container Image PR Validate
+
+on:
+  workflow_call:
+    inputs:
+      image-id:
+        type: string
+        required: true
+      image-dir:
+        type: string
+        required: true
+      environment:
+        description: >
+          Raw dev/prd value from the manifest's environments: list — the job
+          below resolves it to <environment>-golden-image-pull-request itself (a real job,
+          not a `uses:` call, can declare `environment:`), needed only for the
+          Azure OIDC secrets. Registry names come in as the plain literal
+          inputs below, supplied by the caller — never read from vars.*.
+        type: string
+        required: true
+      target-acr-name:
+        type: string
+        required: true
+      source-acr-name:
+        type: string
+        required: true
+      runs-on:
+        description: "Runner label."
+        required: false
+        default: "ubuntu-2404-2core"
+        type: string
+      job-timeout-minutes:
+        required: false
+        default: 30
+        type: number
+
+      # --- Toolchain -----------------------------------------------------------
+      yq-version:
+        description: "mikefarah/yq version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=mikefarah/yq extractVersion=^v(?<version>.*)$
+        default: "4.53.6"
+      yq-sha256:
+        description: >-
+          SHA-256 checksum of yq_linux_amd64 for yq-version. yq doesn't publish a standard
+          per-asset checksums file, so this is pinned directly — keep it paired with yq-version.
+        required: false
+        type: string
+        default: "c5f056448f973ae7d39b5401949648a78f2dc1947d6a8eb65be60d5c504b9385"
+      trivy-version:
+        description: "aquasecurity/trivy version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=aquasecurity/trivy extractVersion=^v(?<version>.*)$
+        default: "0.74.0"
+      container-structure-test-version:
+        description: "GoogleContainerTools/container-structure-test version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=GoogleContainerTools/container-structure-test extractVersion=^v(?<version>.*)$
+        default: "1.19.3"
+      crane-version:
+        description: "google/go-containerregistry (crane) version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=google/go-containerregistry extractVersion=^v(?<version>.*)$
+        default: "0.22.1"
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+      AZURE_TENANT_ID:
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  validate:
+    name: Build and Validate
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.job-timeout-minutes }}
+    # PR validation uses the read-only golden-image identity, never the deployment identity.
+    environment: ${{ inputs.environment }}-golden-image-pull-request
+    concurrency:
+      group: pr-${{ github.event.pull_request.number }}-${{ inputs.image-id }}-${{ inputs.environment }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Docker
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Install Build Tooling
+        uses: $/.github/actions/container-image-install-build-tooling
+        with:
+          yq-version: ${{ inputs.yq-version }}
+          yq-sha256: ${{ inputs.yq-sha256 }}
+          trivy-version: ${{ inputs.trivy-version }}
+          container-structure-test-version: ${{ inputs.container-structure-test-version }}
+          crane-version: ${{ inputs.crane-version }}
+
+      - id: meta
+        name: Parse Image Metadata
+        uses: $/.github/actions/container-image-parse-image-metadata
+        with:
+          image-id: ${{ inputs.image-id }}
+          image-dir: ${{ inputs.image-dir }}
+
+      - name: Azure Login
+        uses: $/.github/actions/azure-login
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Azure Container Registry Login (Target)
+        uses: $/.github/actions/container-image-acr-login
+        with:
+          acr-name: ${{ inputs.target-acr-name }}
+
+      - name: Azure Container Registry Login (Source)
+        if: steps.meta.outputs.parent-kind == 'internal' && inputs.source-acr-name != inputs.target-acr-name
+        uses: $/.github/actions/container-image-acr-login
+        with:
+          acr-name: ${{ inputs.source-acr-name }}
+
+      - id: freshness
+        name: Check Image Freshness
+        uses: $/.github/actions/container-image-check-image-freshness
+        with:
+          parent-kind: ${{ steps.meta.outputs.parent-kind }}
+          parent-repo: ${{ steps.meta.outputs.parent-repo }}
+          target-repo: ${{ steps.meta.outputs.target-repo }}
+          source-acr-name: ${{ inputs.source-acr-name }}
+          target-acr-name: ${{ inputs.target-acr-name }}
+
+      - id: args
+        name: Render Build Args
+        uses: $/.github/actions/container-image-render-build-args
+        with:
+          image-dir: ${{ inputs.image-dir }}
+          manifest: ${{ steps.meta.outputs.manifest }}
+
+      # A dependent image whose internal parent hasn't been published to ACR yet has
+      # nothing to build FROM (status != ok) — skip it rather than fail the PR check.
+      - id: build
+        name: Docker Build
+        if: steps.freshness.outputs.status == 'ok'
+        uses: $/.github/actions/container-image-docker-build
+        with:
+          image-dir: ${{ inputs.image-dir }}
+          dockerfile: ${{ steps.meta.outputs.dockerfile }}
+          target-repo: ${{ steps.meta.outputs.target-repo }}
+          target-acr-name: ${{ inputs.target-acr-name }}
+          version: pr-${{ github.event.pull_request.number }}
+          build-args: ${{ steps.args.outputs.build-args }}
+          parent-ref: ${{ steps.freshness.outputs.parent-ref }}
+          parent-digest: ${{ steps.freshness.outputs.parent-digest }}
+          content-hash: ${{ steps.args.outputs.content-hash }}
+
+      - id: trivy-scan
+        name: Trivy Scan and SBOM Generation
+        if: steps.freshness.outputs.status == 'ok'
+        uses: $/.github/actions/container-image-trivy-scan
+        with:
+          image-ref: ${{ steps.build.outputs.image-ref }}
+          waiver-file: ${{ steps.meta.outputs.trivy-waiver-file }}
+          image-id: ${{ steps.meta.outputs.type }}-${{ steps.meta.outputs.name }}-${{ inputs.environment }}
+
+      - id: structure-test
+        name: Acceptance Tests
+        if: steps.freshness.outputs.status == 'ok'
+        uses: $/.github/actions/container-image-structure-test
+        with:
+          image-ref: ${{ steps.build.outputs.image-ref }}
+          configs: ${{ steps.meta.outputs.structure-test-configs }}

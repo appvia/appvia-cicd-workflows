@@ -1,0 +1,147 @@
+---
+name: VM Image Validate
+
+on:
+  workflow_call:
+    inputs:
+      image-json:
+        description: JSON for one build from build_manifests/<id>.yml
+        required: true
+        type: string
+      gallery-resource-group:
+        description: Resource group containing the Shared Image Gallery — resolved by the caller from vars.GALLERY_RESOURCE_GROUP
+        required: true
+        type: string
+      gallery-name:
+        description: Shared Image Gallery name — resolved by the caller from vars.GALLERY_NAME
+        required: true
+        type: string
+      gallery-subscription-id:
+        description: Subscription containing the Shared Image Gallery, when it differs from this build's own — resolved by the caller from vars.GALLERY_SUBSCRIPTION_ID. Empty defaults to this build's own subscription.
+        required: false
+        type: string
+        default: ""
+      pre-provisioned-gallery:
+        description: Accepted for caller parity with vm-image-build; validation never creates gallery resources so it has no effect here.
+        required: false
+        type: boolean
+        default: false
+      runs-on:
+        description: "Runner label."
+        required: false
+        default: "ubuntu-2404-2core"
+        type: string
+      job-timeout-minutes:
+        description: >-
+          Job timeout in minutes, applied to every job. Raise it for slow Azure resources: an Azure
+          Firewall and similar can take around forty-five minutes on its own.
+        required: false
+        default: 90
+        type: number
+      packer-version:
+        description: "hashicorp/packer version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=hashicorp/packer
+        default: "1.16.0"
+      yq-version:
+        description: "mikefarah/yq version to install."
+        required: false
+        type: string
+        # renovate: datasource=github-releases depName=mikefarah/yq extractVersion=^v(?<version>.*)$
+        default: "4.53.6"
+      yq-sha256:
+        description: SHA-256 checksum of yq_linux_amd64 for yq-version.
+        required: false
+        type: string
+        default: "c5f056448f973ae7d39b5401949648a78f2dc1947d6a8eb65be60d5c504b9385"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  validate:
+    name: Packer Validate
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.job-timeout-minutes }}
+
+    # The JSON environment selects the landing zone, not a workload Terraform environment.
+    environment: ${{ fromJson(inputs.image-json).environment }}-golden-image-pull-request
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Build Tooling
+        uses: $/.github/actions/vm-image-install-build-tooling
+        with:
+          packer-version: ${{ inputs.packer-version }}
+          yq-version: ${{ inputs.yq-version }}
+          yq-sha256: ${{ inputs.yq-sha256 }}
+
+      - name: Azure Login
+        uses: $/.github/actions/azure-login
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - id: parse
+        name: Parse Image Metadata
+        uses: $/.github/actions/vm-image-parse-image-metadata
+        with:
+          image-json: ${{ inputs.image-json }}
+
+      - id: content-hash
+        name: Compute Content Hash
+        uses: $/.github/actions/vm-image-compute-content-hash
+        with:
+          image-id: ${{ steps.parse.outputs.image-id }}
+          image-json: ${{ inputs.image-json }}
+
+      - id: vars
+        name: Generate Packer Vars
+        uses: $/.github/actions/vm-image-packer-generate-vars
+        with:
+          parent-type: ${{ steps.parse.outputs.parent-type }}
+          image-id: ${{ steps.parse.outputs.image-id }}
+          os-family: ${{ steps.parse.outputs.os-family }}
+          # Mapped from the new inputs instead of vars.*
+          gallery-name: ${{ inputs.gallery-name }}
+          gallery-resource-group: ${{ inputs.gallery-resource-group }}
+          gallery-subscription-id: ${{ inputs.gallery-subscription-id }}
+          target-gallery-image-definition: ${{ steps.parse.outputs.target-gallery-image-definition }}
+          replication-locations-json: ${{ steps.parse.outputs.replication-locations-json }}
+          region: ${{ steps.parse.outputs.region }}
+          parent-publisher: ${{ steps.parse.outputs.parent-publisher }}
+          parent-offer: ${{ steps.parse.outputs.parent-offer }}
+          parent-sku: ${{ steps.parse.outputs.parent-sku }}
+          parent-marketplace-version: ${{ steps.parse.outputs.parent-marketplace-version }}
+          parent-gallery-image-definition: ${{ steps.parse.outputs.parent-gallery-image-definition }}
+          parent-gallery-version: ${{ steps.parse.outputs.parent-gallery-version }}
+          plan-name: ${{ steps.parse.outputs.plan-name }}
+          plan-product: ${{ steps.parse.outputs.plan-product }}
+          plan-publisher: ${{ steps.parse.outputs.plan-publisher }}
+          vm-size: ${{ steps.parse.outputs.vm-size }}
+          winrm-bootstrap: ${{ steps.parse.outputs.winrm-bootstrap }}
+          tags-json: ${{ steps.parse.outputs.tags-json }}
+          ansible-roles-json: ${{ steps.parse.outputs.ansible-roles-json }}
+          ansible-vars-file: ${{ steps.parse.outputs.ansible-vars-file }}
+          image-build-version: "0.0.99999999"
+          parent-version: "0.0.0"
+          content-hash: ${{ steps.content-hash.outputs.content-hash }}
+          private-network-name: "vnet-mock"
+          private-subnet-name: "subnet-mock"
+          private-network-resource-group-name: "rg-mock"
+
+      - name: Packer Init and Validate
+        shell: bash
+        env:
+          TEMPLATE_DIR: ${{ steps.vars.outputs.template-dir }}
+          PKRVARS_FILE: ${{ steps.vars.outputs.pkrvars-file }}
+        run: |
+          set -euo pipefail
+          cd "$TEMPLATE_DIR"
+          packer init .
+          packer validate -var-file="$PKRVARS_FILE" .
