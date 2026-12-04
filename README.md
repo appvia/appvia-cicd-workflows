@@ -50,6 +50,19 @@ The summary is built by two composite actions, [terragrunt-plan-collect](./docs/
 
 The Terraform and Terragrunt plan-and-apply workflows enforce a centralised tagging policy. By default every taggable AWS resource must carry `Environment` (one of `Production`, `Staging`, `Uat`, `Testing`, `Development`, `Sandbox`), `Product` and `GitRepo`; S3 buckets, RDS instances and DynamoDB tables need `DataClassification`; and non-production EC2 and RDS instances need a `Schedule`. Missing keys are caught by the centralised tflint rules, and the [terraform-tag-check](./docs/actions.md#terraform-tag-check) action applies the rules in [config/tagging-policy.yaml](./config/tagging-policy.yaml) to the planned tags of every resource being created or updated. Violations are reported as warnings by default (`tag-policy-mode: audit`); set `tag-policy-mode: enforce` to fail the pipeline on a violation. The outcome is shown in the pull request status comment. Rules are YAML configuration, so adding one needs no code. See [Tagging Policy](./docs/terraform-plan-and-apply-aws.md#tagging-policy) for the rule syntax and how to fix failures.
 
+## Renovate Preset
+
+[config/renovate.json](./config/renovate.json) is a shared Renovate preset: `config:best-practices`, `chore` commits, a Monday schedule, a 3-day wait on version updates, and an `update:<type>` label on every PR. To use it, a repository's `renovate.json` extends it, and adds anything specific to that repository underneath:
+
+```json
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>appvia/appvia-cicd-workflows//config/renovate"]
+}
+```
+
+Renovate reads the preset from this repository's default branch, so it relies on this repository staying public for repositories in other organisations.
+
 ## Composite Actions
 
 The workflows are built from composite actions in [.github/actions](./.github/actions), which can also be used directly in your own workflows (`uses: appvia/appvia-cicd-workflows/.github/actions/<action-name>@<ref>`). See [Composite Actions](./docs/actions.md) for the inputs, outputs and examples of each.
