@@ -1,0 +1,41 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Shared Renovate defaults for Appvia repositories",
+  "extends": [
+    "config:best-practices",
+    ":semanticCommitTypeAll(chore)",
+    "schedule:earlyMondays"
+  ],
+  "packageRules": [
+    {
+      "description": "Wait 3 days before raising version updates, so broken or pulled releases are skipped",
+      "matchUpdateTypes": ["major", "minor", "patch"],
+      "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": "Label by update type, so the merge job can pick what to approve",
+      "matchUpdateTypes": ["major"],
+      "addLabels": ["update:major"]
+    },
+    {
+      "matchUpdateTypes": ["minor"],
+      "addLabels": ["update:minor"]
+    },
+    {
+      "matchUpdateTypes": ["patch"],
+      "addLabels": ["update:patch"]
+    },
+    {
+      "matchUpdateTypes": ["digest", "pinDigest"],
+      "addLabels": ["update:digest"]
+    },
+    {
+      "matchUpdateTypes": ["pin"],
+      "addLabels": ["update:pin"]
+    },
+    {
+      "matchUpdateTypes": ["lockFileMaintenance"],
+      "addLabels": ["update:lockfile"]
+    }
+  ]
+}
