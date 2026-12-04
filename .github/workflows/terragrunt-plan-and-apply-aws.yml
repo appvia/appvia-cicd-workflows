@@ -708,7 +708,7 @@ jobs:
       - terragrunt-plan
     steps:
       - name: Setup Infracost
-        uses: infracost/actions/setup@a5783eb98adc93aa7a0049fce0abb06fdd30770a # v5
+        uses: infracost/actions/setup@57439dfedd082925ec2ea437469312b772518f17 # v5
         with:
           api-key: ${{ secrets.infracost-api-key }}
           currency: GBP
