@@ -419,12 +419,18 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Terraform Docs
-        id: docs
-        uses: terraform-docs/gh-actions@6de6da0cefcc6b4b7a5cbea4d79d97060733093c # v1.4.1
+      # Two steps required: a step can have either `uses` or `run`, not both
+      - name: Generate Terraform Docs
+        uses: docker://quay.io/terraform-docs/terraform-docs:0.25.1@sha256:7b2a74a2b9a9e6af41200335da47b73a64c39a0edd5afb91bc921f0a77eae681
         with:
-          fail-on-diff: true
-          working-dir: ${{ inputs.terraform-dir }}
+          args: markdown table --indent 2 --output-mode inject --output-file README.md ${{ inputs.terraform-dir }}
+      - name: Check Terraform Docs
+        id: docs
+        run: |
+          if ! git diff --exit-code; then
+            echo "::error::README is out of date. Run terraform-docs v0.25.1 and commit the result."
+            exit 1
+          fi
 
   terraform-infracost:
     name: "Get Cost Estimate"
