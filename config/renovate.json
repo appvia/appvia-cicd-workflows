@@ -36,6 +36,12 @@
     {
       "matchUpdateTypes": ["lockFileMaintenance"],
       "addLabels": ["update:lockfile"]
+    },
+    {
+      "description": "Pin Terraform module sources to a commit",
+      "matchManagers": ["terraform"],
+      "matchDepTypes": ["module"],
+      "pinDigests": true
     }
   ]
 }
