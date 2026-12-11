@@ -271,7 +271,7 @@ jobs:
       - name: Login to Amazon ECR
         if: ${{ env.ENABLE_LOGIN_OIDC == 'true' && env.ENABLE_PUSH == 'true' }}
         id: login-ecr
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2
       - name: Prepare build args
         id: build-args
         run: |
