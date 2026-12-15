@@ -88,6 +88,8 @@ runs:
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
       id: comment
       if: always() && steps.changed-files.outputs.count != '0'
+      env:
+        WORKLOADS_DIR: ${{ inputs.workloads-dir }}
       with:
         github-token: ${{ inputs.github-token }}
         script: |
@@ -107,7 +109,11 @@ runs:
             .replace(/❌/g, '❌')
             .replace(/ℹ️/g, 'ℹ️');
 
-          const body = `### 🚀 Kubernetes Platform Promotion Validation
+          // One comment per workloads-dir, so callers running the action twice don't overwrite each other
+          const marker = `<!-- kubernetes-platform-promotion:${process.env.WORKLOADS_DIR} -->`;
+
+          const body = `${marker}
+          ### 🚀 Kubernetes Platform Promotion Validation
 
           <details>
           <summary>View Validation Results</summary>
@@ -121,8 +127,7 @@ runs:
           ---
           *Workflow Run: [${{ github.workflow }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})*`;
 
-          // Find existing comment
-          const { data: comments } = await github.rest.issues.listComments({
+          const comments = await github.paginate(github.rest.issues.listComments, {
             owner: context.repo.owner,
             repo: context.repo.repo,
             issue_number: context.issue.number,
@@ -130,7 +135,7 @@ runs:
 
           const existingComment = comments.find(comment =>
             comment.user.type === 'Bot' &&
-            comment.body.includes('🚀 Promotion Validation')
+            comment.body.includes(marker)
           );
 
           if (existingComment) {
