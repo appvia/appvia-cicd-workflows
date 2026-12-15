@@ -38,12 +38,17 @@ runs:
     - name: Get Changed Files
       shell: bash
       id: changed-files
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        WORKLOADS_DIR: ${{ inputs.workloads-dir }}
       run: |
         # Get changed files between PR base and head
-        CHANGED_FILES=$(git diff --name-only ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }} -- '${{ inputs.workloads-dir }}/**/*.yaml' | grep -v '/values/' | grep -v '/overlays/' || true)
+        CHANGED_FILES=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- "$WORKLOADS_DIR/**/*.yaml" | grep -v '/values/' | grep -v '/overlays/' || true)
 
         # Convert newline-separated to space-separated for arguments
-        FILES_SPACE=$(echo "$CHANGED_FILES" | tr '\n' ' ' | xargs)
+        # Trim the trailing space. Not xargs, which fails on a quote in a file name.
+        FILES_SPACE=$(echo "$CHANGED_FILES" | tr '\n' ' ' | sed 's/ *$//')
 
         echo "files<<FILESEOF" >> $GITHUB_OUTPUT
         echo "$FILES_SPACE" >> $GITHUB_OUTPUT
@@ -61,10 +66,12 @@ runs:
       shell: bash
       id: validate
       if: steps.changed-files.outputs.count != '0'
+      env:
+        # File names come from the PR, so pass them as data rather than into the script text
+        CHANGED_FILES: ${{ steps.changed-files.outputs.files }}
+        WORKLOADS_DIR: ${{ inputs.workloads-dir }}
+        PROMOTION_ORDER: ${{ inputs.promotion-order }}
       run: |
-        # Get changed files as arguments
-        CHANGED_FILES="${{ steps.changed-files.outputs.files }}"
-
         if [[ -z "$CHANGED_FILES" ]]; then
           echo "No relevant files changed."
           echo "summary=No environment files changed." >> $GITHUB_OUTPUT
@@ -72,7 +79,7 @@ runs:
         fi
 
         # Run validation script
-        ./ci-scripts/validate-promotion.sh "${{ inputs.workloads-dir }}" "${{ inputs.promotion-order }}" $CHANGED_FILES | tee validation_output.txt
+        ./ci-scripts/validate-promotion.sh "$WORKLOADS_DIR" "$PROMOTION_ORDER" $CHANGED_FILES | tee validation_output.txt
 
         # Capture exit code
         EXIT_CODE=${PIPESTATUS[0]}
