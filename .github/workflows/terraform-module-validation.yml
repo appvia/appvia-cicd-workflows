@@ -122,7 +122,7 @@ jobs:
       - name: Install Dependencies
         run: npm install @commitlint/config-conventional @commitlint/cli
       - name: Retrieve Commit Configuration
-        uses: appvia/appvia-cicd-workflows/.github/actions/cicd-config@main # main
+        uses: appvia/appvia-cicd-workflows/.github/actions/cicd-config@513827cf6d6be6b1cf8c979b385d969aa8e39be1 # main
         with:
           source: config/commitlint.config.js
           destination: commitlint.config.js
@@ -171,7 +171,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Terraform Bootstrap
         id: bootstrap
-        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@main # main
+        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@513827cf6d6be6b1cf8c979b385d969aa8e39be1 # main
         with:
           actions-id: ${{ secrets.actions-id }}
           actions-secret: ${{ secrets.actions-secret }}
@@ -206,7 +206,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Terraform Bootstrap
         id: bootstrap
-        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@main # main
+        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@513827cf6d6be6b1cf8c979b385d969aa8e39be1 # main
         with:
           actions-id: ${{ secrets.actions-id }}
           actions-secret: ${{ secrets.actions-secret }}
@@ -238,7 +238,7 @@ jobs:
           node-version: ${{ inputs.node-version }}
       - name: Terraform Bootstrap
         id: bootstrap
-        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@main # main
+        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@513827cf6d6be6b1cf8c979b385d969aa8e39be1 # main
         with:
           actions-id: ${{ secrets.actions-id }}
           actions-secret: ${{ secrets.actions-secret }}
@@ -269,7 +269,7 @@ jobs:
           node-version: ${{ inputs.node-version }}
       - name: Terraform Bootstrap
         id: bootstrap
-        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@main # main
+        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@513827cf6d6be6b1cf8c979b385d969aa8e39be1 # main
         with:
           actions-id: ${{ secrets.actions-id }}
           actions-secret: ${{ secrets.actions-secret }}
@@ -303,7 +303,7 @@ jobs:
           fi
       - name: Terraform Bootstrap
         id: bootstrap
-        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@main # main
+        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@513827cf6d6be6b1cf8c979b385d969aa8e39be1 # main
         with:
           actions-id: ${{ secrets.actions-id }}
           actions-secret: ${{ secrets.actions-secret }}
@@ -341,7 +341,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Terraform Bootstrap
         id: bootstrap
-        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@main # main
+        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@513827cf6d6be6b1cf8c979b385d969aa8e39be1 # main
         with:
           actions-id: ${{ secrets.actions-id }}
           actions-secret: ${{ secrets.actions-secret }}
@@ -385,7 +385,7 @@ jobs:
           node-version: ${{ inputs.node-version }}
       - name: Terraform Bootstrap
         id: bootstrap
-        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@main # main
+        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap-noauth@513827cf6d6be6b1cf8c979b385d969aa8e39be1 # main
         with:
           actions-id: ${{ secrets.actions-id }}
           actions-secret: ${{ secrets.actions-secret }}
