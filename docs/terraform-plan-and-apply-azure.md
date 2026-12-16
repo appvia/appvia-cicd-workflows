@@ -12,7 +12,7 @@ The workflow runs one `validate-and-plan` job per environment, then a `comment` 
 2. **Install tool binaries** — downloads each tool and **verifies its SHA256 checksum** before use, then caches the binaries (blank-runner caching — no prebuilt image needed).
 3. **Commitlint** (optional) — validates PR commit messages against the central commitlint config.
 4. **Terraform Format** — `terraform fmt -check -recursive`.
-5. **TFLint** — using the centralised `.tflint.hcl`.
+5. **TFLint** — with the `azurerm` ruleset (pinned in the workflow), or the caller's own `.tflint.hcl` in `working-directory` if there is one.
 6. **GitHub App token** (optional) — mints a token and rewrites `https://github.com/` via `git insteadOf` so **private modules and central policies** resolve.
 7. **Azure login** — OIDC (`azure/login`) using the **read-only** plan service principal.
 8. **Terraform Init / Validate** — initialises the `azurerm` backend and validates.
