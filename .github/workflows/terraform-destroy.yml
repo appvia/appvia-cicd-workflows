@@ -188,7 +188,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Terraform Bootstrap
         id: bootstrap
-        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap@main # main
+        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap@513827cf6d6be6b1cf8c979b385d969aa8e39be1 # main
         with:
           actions-id: ${{ secrets.actions-id }}
           actions-secret: ${{ secrets.actions-secret }}
@@ -246,7 +246,7 @@ jobs:
         run: sha256sum tfplan > tfplan.checksum
       - name: Encrypt Plan Artifacts
         if: inputs.enable-plan-encryption
-        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-plan-encrypt@main
+        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-plan-encrypt@513827cf6d6be6b1cf8c979b385d969aa8e39be1 # main
         with:
           encryption-key: ${{ secrets.encryption-key }}
           working-directory: ${{ inputs.working-directory }}
@@ -288,7 +288,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Terraform Bootstrap
         id: bootstrap
-        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap@main # main
+        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-bootstrap@513827cf6d6be6b1cf8c979b385d969aa8e39be1 # main
         with:
           actions-id: ${{ secrets.actions-id }}
           actions-secret: ${{ secrets.actions-secret }}
@@ -316,7 +316,7 @@ jobs:
         continue-on-error: true
       - name: Decrypt Plan Artifacts
         if: inputs.enable-plan-encryption
-        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-plan-decrypt@main
+        uses: appvia/appvia-cicd-workflows/.github/actions/terraform-plan-decrypt@513827cf6d6be6b1cf8c979b385d969aa8e39be1 # main
         with:
           encryption-key: ${{ secrets.encryption-key }}
           working-directory: ${{ inputs.working-directory }}
