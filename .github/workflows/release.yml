@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   release:
-    uses: appvia/appvia-cicd-workflows/.github/workflows/terraform-module-release.yml@12ee437a776b7193fd88a039a9f393423bd7d909 # main
+    uses: appvia/appvia-cicd-workflows/.github/workflows/terraform-module-release.yml@138448d1627cb3e18786e17adbbc72b51ce4df95 # main
     name: GitHub Release
     with:
       enable-cliff: true
