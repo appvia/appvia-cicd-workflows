@@ -51,6 +51,15 @@ jobs:
           flags: "-ignore SC2086"
           shellcheck: true
 
+  action-pinning:
+    name: "Action Pinning"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check actions are pinned to commit SHAs
+        run: bash scripts/check_action_pinning.sh
+
   yamllint:
     name: "Linting YAML"
     runs-on: ubuntu-latest
