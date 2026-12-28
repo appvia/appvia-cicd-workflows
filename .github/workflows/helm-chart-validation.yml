@@ -297,7 +297,7 @@ jobs:
         run: |
           [ -f ".checkov.yml" ] || echo "{}" > .checkov.yml
       - name: Run Checkov
-        uses: bridgecrewio/checkov-action@172e92467db810283fc976574dcdd08a704bc432 # v12
+        uses: bridgecrewio/checkov-action@fdf85bc60e61da6ec67adebb33609976e3ad7c31 # v12
         with:
           config_file: ${{ inputs.working-directory }}/.checkov.yml
           directory: ${{ inputs.working-directory }}/${{ inputs.charts-dir }}
