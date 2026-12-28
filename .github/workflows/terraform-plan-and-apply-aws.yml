@@ -543,7 +543,7 @@ jobs:
           fi
       - name: Run Checkov
         id: security
-        uses: bridgecrewio/checkov-action@172e92467db810283fc976574dcdd08a704bc432 # v12
+        uses: bridgecrewio/checkov-action@fdf85bc60e61da6ec67adebb33609976e3ad7c31 # v12
         with:
           config_file: .checkov.yml
           directory: ${{ inputs.working-directory }}
